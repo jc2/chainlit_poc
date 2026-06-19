@@ -1,0 +1,19 @@
+[project]
+name = "python-template-poc"
+version = "0.1.0"
+description = "A template repository for agentic systems"
+readme = "README.md"
+requires-python = "==3.13.*"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "python-dotenv",
+    "ipython",
+    "pytest",
+    "pytest-asyncio",
+    "pydantic-ai",
+    "chainlit",
+    "sqlalchemy",
+    "asyncpg",
+    "greenlet>=3.5.2",
+]

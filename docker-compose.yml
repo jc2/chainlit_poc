@@ -1,0 +1,54 @@
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=chainlit_poc
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./db_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  pgweb:
+    image: sosedoff/pgweb
+    ports:
+      - "8081:8081"
+    environment:
+      - DATABASE_URL=postgres://postgres:postgres@db:5432/chainlit_poc?sslmode=disable
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  fastapi:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+      - /app/.venv
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app
+    command: uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload
+
+  chainlit-app:
+    build: .
+    ports:
+      - "8001:8001"
+    volumes:
+      - .:/app
+      - /app/.venv
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/chainlit_poc
+      - PYTHONPATH=/app
+    command: chainlit run src/chat.py -w --port 8001 --host 0.0.0.0
+    depends_on:
+      - db
+    restart: unless-stopped
