@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "chainlit",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": ["-c", "PYTHONPATH=. uv run chainlit run src/chat.py --port 8001 --headless"],
+      "port": 8001
+    }
+  ]
+}

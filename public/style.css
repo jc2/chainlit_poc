@@ -1,0 +1,26 @@
+/* POC Reasoning Lab — light cosmetic touches.
+   Kept intentionally generic to avoid coupling to Chainlit's internal,
+   version-specific class names. */
+
+/* Slightly roomier reading width for the wide layout. */
+:root {
+  --cl-poc-accent: #c084fc;
+}
+
+/* Monospace numbers read better for tokens/cost. */
+.font-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Give streamed code blocks a calmer look. */
+pre code {
+  border-radius: 8px;
+  font-size: 0.85rem;
+}
+
+/* Subtle accent bar on the reasoning/CoT steps so "thinking" stands out.
+   Targets the step container by its data attribute, which is stable. */
+[data-step-type="llm"] {
+  border-left: 2px solid var(--cl-poc-accent);
+  padding-left: 0.5rem;
+}

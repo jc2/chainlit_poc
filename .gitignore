@@ -85,5 +85,7 @@ Icon
 .uv/
 
 db_data/
-.chainlit
+# Keep .chainlit/config.toml under version control (it defines cot="full",
+# layout, theme...). Ignore only the auto-generated translations/.files.
+.chainlit/translations/
 .files
