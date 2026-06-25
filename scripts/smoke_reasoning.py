@@ -19,7 +19,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 load_dotenv()
 
-# --- Model pointing at the LiteLLM proxy (same as src/agent.py) -------------
+# --- Model pointing at the LiteLLM proxy (same as src/agent/pydantic_agent.py) ---
 provider = OpenAIProvider(
     base_url=os.getenv("LITELLM_BASE_URL", "http://localhost:4000"),
     api_key=os.getenv("POC_API_KEY"),

@@ -22,19 +22,6 @@ services:
       - db
     restart: unless-stopped
 
-  fastapi:
-    build: .
-    ports:
-      - "8000:8000"
-    volumes:
-      - .:/app
-      - /app/.venv
-    env_file:
-      - .env
-    environment:
-      - PYTHONPATH=/app
-    command: uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload
-
   chainlit-app:
     build: .
     ports:
@@ -48,7 +35,7 @@ services:
       - PYTHONUNBUFFERED=1
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/chainlit_poc
       - PYTHONPATH=/app
-    command: chainlit run src/chat.py -w --port 8001 --host 0.0.0.0
+    command: chainlit run src/ui/app.py -w --port 8001 --host 0.0.0.0
     depends_on:
       - db
     restart: unless-stopped

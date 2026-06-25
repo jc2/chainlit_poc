@@ -1,10 +1,11 @@
-"""The Pydantic AI agent: model wiring, reasoning settings and tools.
+"""The concrete Pydantic AI agent: model wiring, reasoning settings and tools.
 
-The agent talks to a local LiteLLM proxy through the OpenAI-compatible API.
-POC-specific points:
+Part of the PRODUCER layer (`src/agent`). `pydantic_runner.py` drives this agent
+and turns its streaming events into the `src/core` contract. It talks to a local
+LiteLLM proxy through the OpenAI-compatible API. POC-specific points:
 
-* A custom ``http_client`` (from ``src/cost.py``) instruments every call so we
-  can show provider metadata in the debug panel.
+* A custom ``http_client`` (from ``src/agent/pricing.py``) instruments every call
+  so we can show provider metadata in the debug panel.
 * ``get_model()`` builds (and caches) one model per proxy model id, so the user
   can switch models live via Chainlit Chat Profiles.
 * ``build_model_settings()`` lets the Settings panel tune ``reasoning_effort``
@@ -18,8 +19,8 @@ from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from src.cost import create_http_client
-from src.tools import ALL_TOOLS
+from src.agent.pricing import create_http_client
+from src.agent.tools import ALL_TOOLS
 
 load_dotenv()
 
@@ -97,8 +98,8 @@ SYSTEM_PROMPT = (
     "notation; write any math in plain text or inline code (e.g. `x = 0.05`)."
 )
 
-# The shared agent. Its default model is overridden per-turn from chat.py via
-# `agent.iter(..., model=get_model(selected))`. Tools come from src/tools.py.
+# The shared agent. Its default model is overridden per-turn by the runner via
+# `agent.iter(..., model=get_model(selected))`. Tools come from src/agent/tools.py.
 agent = Agent(
     get_model(DEFAULT_MODEL),
     system_prompt=SYSTEM_PROMPT,

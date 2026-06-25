@@ -24,6 +24,10 @@ export default function SessionStats() {
   return (
     <div className="space-y-2">
       <div className="px-1 text-xs text-muted-foreground">
+        Running totals for this whole conversation (the card under each answer
+        shows that single turn). Reopens after every message.
+      </div>
+      <div className="px-1 text-xs text-muted-foreground">
         Model: <span className="font-mono">{p.model}</span>
       </div>
 

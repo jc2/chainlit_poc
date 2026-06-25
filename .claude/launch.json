@@ -4,7 +4,7 @@
     {
       "name": "chainlit",
       "runtimeExecutable": "sh",
-      "runtimeArgs": ["-c", "PYTHONPATH=. uv run chainlit run src/chat.py --port 8001 --headless"],
+      "runtimeArgs": ["-c", "PYTHONPATH=. uv run chainlit run src/ui/app.py --port 8001 --headless"],
       "port": 8001
     }
   ]

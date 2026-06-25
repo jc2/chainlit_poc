@@ -2,43 +2,13 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "FastAPI: uvicorn",
-            "type": "debugpy",
-            "request": "launch",
-            "module": "uvicorn",
-            "args": [
-                "src.app:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "8000",
-                "--reload"
-            ],
-            "jinja": true,
-            "justMyCode": true,
-            "env": {
-                "PYTHONPATH": "${workspaceFolder}"
-            }
-        },
-        {
-            "name": "Python: src/main.py",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${workspaceFolder}/src/main.py",
-            "console": "integratedTerminal",
-            "justMyCode": true,
-            "env": {
-                "PYTHONPATH": "${workspaceFolder}"
-            }
-        },
-        {
             "name": "Chainlit",
             "type": "debugpy",
             "request": "launch",
             "module": "chainlit",
             "args": [
                 "run",
-                "src/chat.py",
+                "src/ui/app.py",
                 "-w",
                 "--port",
                 "8001"

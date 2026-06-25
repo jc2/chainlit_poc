@@ -9,4 +9,4 @@ RUN pip install uv
 # Install system dependencies using uv
 RUN uv pip install --system -e .
 
-EXPOSE 8000
+EXPOSE 8001

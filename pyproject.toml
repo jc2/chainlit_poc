@@ -5,10 +5,8 @@ description = "A template repository for agentic systems"
 readme = "README.md"
 requires-python = "==3.13.*"
 dependencies = [
-    "fastapi",
-    "uvicorn",
     "python-dotenv",
-    "ipython",
+    "httpx",
     "pytest",
     "pytest-asyncio",
     "pydantic-ai",
@@ -16,4 +14,11 @@ dependencies = [
     "sqlalchemy",
     "asyncpg",
     "greenlet>=3.5.2",
+]
+
+[tool.pytest.ini_options]
+# Async tests run without per-test @pytest.mark.asyncio.
+asyncio_mode = "auto"
+markers = [
+    "integration: hits the live LiteLLM proxy (needs POC_API_KEY); auto-skipped if unreachable",
 ]

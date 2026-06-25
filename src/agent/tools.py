@@ -6,8 +6,9 @@ and safe. Pydantic AI builds each tool's JSON schema automatically from the
 function signature (type hints) and the docstring, so clear docstrings double as
 the tool description the model sees.
 
-They are registered on the agent in ``src/agent.py`` via ``Agent(..., tools=[...])``.
-When the model calls one, Chainlit renders it as a collapsible ``tool`` step.
+They are registered on the agent in ``src/agent/pydantic_agent.py`` via
+``Agent(..., tools=[...])``. When the model calls one, the UI renders it as a
+collapsible ``tool`` step.
 """
 
 from __future__ import annotations
@@ -111,5 +112,5 @@ def roll_dice(sides: int = 6) -> str:
     return f"🎲 Rolled a {value} (d{sides})."
 
 
-# Convenience list consumed by src/agent.py
+# Convenience list consumed by src/agent/pydantic_agent.py
 ALL_TOOLS = [calculator, current_time, fake_weather, roll_dice]
