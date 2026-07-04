@@ -1,8 +1,8 @@
 // Voice input for the POC — browser Web Speech API (no backend STT needed).
 //
-// The LiteLLM proxy exposes no transcription model, so we transcribe in the
-// browser with SpeechRecognition and write the result into Chainlit's composer.
-// This script is loaded via [UI] custom_js in .chainlit/config.toml.
+// We don't run a transcription model server-side; we transcribe in the browser
+// with SpeechRecognition and write the result into Chainlit's composer (the user
+// reviews it and hits send). Loaded via [UI] custom_js in .chainlit/config.toml.
 (function () {
   "use strict";
 

@@ -1,0 +1,5 @@
+/* Custom styles loaded via `custom_css` in .chainlit/config.toml.
+ *
+ * The voice-input mic button (public/voice.js) is fully inline-styled and
+ * injected next to the send button, so it needs no rules here. Add any future
+ * UI tweaks below. */

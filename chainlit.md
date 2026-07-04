@@ -1,26 +1,14 @@
-# 🧠 Reasoning Lab — Chainlit POC
+# Welcome to Chainlit! 🚀🤖
 
-A demo to **show off Chainlit** as an advanced chat front-end over a Pydantic AI
-agent. It surfaces what a normal chatbot usually hides.
+Hi there, Developer! 👋 We're excited to have you on board. Chainlit is a powerful tool designed to help you prototype, debug and share applications built on top of LLMs.
 
-## What this demo shows
+## Useful Links 🔗
 
-- **🧠 Live reasoning** — the model's "thinking" (`reasoning_content`) streams
-  token by token in a collapsible step.
-- **🔧 Tools** — every tool call shows up as a step with its arguments and result.
-- **📊 Tokens & cost** — a per-answer card breaking down tokens (prompt /
-  reasoning / output) and the **cost in USD**.
-- **📈 Session metrics** — a side panel with running totals.
-- **🐞 Debug mode** — toggle it in ⚙️ to see the raw JSON: `usage`, costs and the
-  proxy headers.
-- **💾 Persistent sessions** — your chats are saved; reopen them from the history.
-- **🤖 Model picker** — switch model from the profile selector at the top.
-- **🎙️ Voice input** — click the mic to dictate instead of typing.
+- **Documentation:** Get started with our comprehensive [Chainlit Documentation](https://docs.chainlit.io) 📚
+- **Discord Community:** Join our friendly [Chainlit Discord](https://discord.gg/k73SQ3FyUh) to ask questions, share your projects, and connect with other developers! 💬
 
-## Getting started
+We can't wait to see what you create with Chainlit! Happy coding! 💻😊
 
-1. Type any message, or click one of the **starters** on the welcome screen.
-2. Open the **⚙️** gear to tune *reasoning effort*, *temperature* or *debug mode*.
-3. Login: any username/password works (it's a demo).
+## Welcome screen
 
-> Default model: `vertex/gemini-3.1-pro-preview` via a LiteLLM proxy. Text + voice.
+To modify the welcome screen, edit the `chainlit.md` file at the root of your project. If you do not want a welcome screen, just leave this file empty.

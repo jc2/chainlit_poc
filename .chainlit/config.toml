@@ -26,10 +26,9 @@ allow_origins = ["*"]
 # Process and display HTML in messages. This can be a security risk (see https://stackoverflow.com/questions/19603097/why-is-it-dangerous-to-render-user-generated-html-or-javascript)
 unsafe_allow_html = false
 
-# Process and display mathematical expressions. Disabled on purpose: this POC
-# talks about money ($1.10, $0.05, costs...) and LaTeX would treat those "$"
-# as math delimiters and render prices in italic math font.
-latex = false
+# Process and display mathematical expressions. This can clash with "$" characters in messages.
+# Enabled so the /markdown demo can render LaTeX.
+latex = true
 
 # Enable rendering of user messages markdown
 user_message_markdown = true
@@ -56,9 +55,9 @@ favorites = false
 # Add emoji reaction when message is received (requires reactions:write OAuth scope)
 reaction_on_message_received = false
 
-# File upload is disabled on purpose for this POC (text + voice only).
+# Authorize users to spontaneously upload files with messages
 [features.spontaneous_file_upload]
-    enabled = false
+    enabled = true
     # Define accepted file types using MIME types
     # Examples:
     # 1. For specific file types:
@@ -97,17 +96,20 @@ reaction_on_message_received = false
 
 [UI]
 # Name of the assistant.
-name = "Reasoning Lab"
+name = "Chainlit POC"
 
-default_theme = "dark"
+# default_theme = "dark"
 
-# Force English for the whole UI so Chainlit's own labels ("Used", "Type your
-# message"…) don't mix with our English strings.
-language = "en-US"
-
+# Wide layout gives charts, tables and the side panel more room.
 layout = "wide"
 
-default_sidebar_state = "open"  # Options: "open", "closed", "hidden"
+# Force a specific language for all users (e.g., "en-US", "he-IL", "fr-FR")
+# If not set, the browser's language will be used
+# language = "en-US"
+
+# layout = "wide"
+
+# default_sidebar_state = "open"  # Options: "open", "closed", "hidden"
 
 # Chat settings display location: "message_composer" (default) or "sidebar" (header)
 # chat_settings_location = "message_composer"
@@ -119,19 +121,21 @@ default_sidebar_state = "open"  # Options: "open", "closed", "hidden"
 confirm_new_chat = true
 
 # Description of the assistant. This is used for HTML tags.
-description = "POC Chainlit: razonamiento en vivo, tools, tokens y costo"
+# description = ""
 
 # Chain of Thought (CoT) display mode. Can be "hidden", "tool_call" or "full".
 cot = "full"
 
 # Specify a CSS file that can be used to customize the user interface.
 # The CSS file can be served from the public directory or via an external link.
-custom_css = "/public/style.css"
+custom_css = "/public/stylesheet.css"
 
 # Specify additional attributes for a custom CSS file
 # custom_css_attributes = "media=\"print\""
 
-# Custom JS: injects a 🎙️ voice-input button (browser Web Speech API → composer).
+# Specify a JavaScript file that can be used to customize the user interface.
+# The JavaScript file can be served from the public directory.
+# Injects the Web Speech API voice button (see public/voice.js).
 custom_js = "/public/voice.js"
 
 # The style of alert boxes. Can be "classic" or "modern".

@@ -1,24 +1,21 @@
-"""Consumers: render an AgentEvent stream into a concrete UI.
-
-    from src.ui import ChainlitTurnRenderer
-"""
+"""The consumer layer: Chainlit UI that renders the `src.core` event stream."""
 
 from src.ui.renderer import (
-    ASSISTANT,
     ChainlitTurnRenderer,
-    build_chat_profiles,
+    accumulate_usage,
     ensure_files_dir,
-    session_stats_element,
+    metrics_summary,
+    session_usage_markdown,
     settings_panel,
-    usage_card_props,
+    update_usage_sidebar,
 )
 
 __all__ = [
-    "ASSISTANT",
     "ChainlitTurnRenderer",
-    "build_chat_profiles",
+    "accumulate_usage",
     "ensure_files_dir",
-    "session_stats_element",
+    "metrics_summary",
+    "session_usage_markdown",
     "settings_panel",
-    "usage_card_props",
+    "update_usage_sidebar",
 ]

@@ -1,8 +1,8 @@
 """Framework-agnostic metric structures.
 
 These describe "what a turn cost" in a way that ANY agent can fill in and ANY UI
-can render (token cards, cost badges, debug panels…). Pure Pydantic, so they
-serialize to JSON out of the box — ready to ship to a React frontend over
+can render (token cards, cost badges, debug panels...). Pure Pydantic, so they
+serialize to JSON out of the box - ready to ship to a React frontend over
 SSE/WebSocket, not just to Chainlit.
 """
 
@@ -17,7 +17,7 @@ class TokenUsage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0  # subset of output_tokens spent "thinking"
-    text_tokens: int = 0  # subset of output_tokens that is visible answer
+    text_tokens: int = 0  # subset of output_tokens that is the visible answer
 
     @computed_field  # included in model_dump()/JSON so the UI doesn't recompute it
     @property
@@ -44,5 +44,5 @@ class TurnMetrics(BaseModel):
     latency_s: float = 0.0
     requests: int = 0  # LLM round-trips (>1 when tools were called)
     tool_calls: int = 0
-    # Opaque provider metadata (e.g. LiteLLM x-litellm-* headers) for debugging.
+    # Opaque provider metadata for debugging (kept for forward-compat).
     provider_meta: list[dict] = Field(default_factory=list)

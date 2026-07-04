@@ -1,210 +1,133 @@
-"""Chainlit entrypoint — thin wiring between a producer and a consumer.
+"""Chainlit entrypoint and lifecycle hooks (the consumer wiring).
 
-This file deliberately knows very little: it does NOT import Pydantic AI or touch
-the agent graph, and it does NOT build Chainlit Steps/widgets by hand. It only:
+Run with:  `chainlit run src/ui/app.py -w`
 
-  * picks a producer  -> RUNNER: AgentRunner   (src/agent)
-  * picks a consumer  -> ChainlitTurnRenderer  (src/ui/renderer)
-  * keeps per-session state (history, settings, stats) and pipes one into the
-    other: ``renderer.consume(RUNNER.run(message, history, options))``.
+This is a customer-service channel for a health clinic:
+- No login. It is the AGENT's job to get the patient to identify themselves
+  (the front-desk Identification step); there is no auth and no session
+  persistence.
+- No model picker. The single model is fixed via `LLM_MODEL` in the environment.
+- No starters/shortcuts. The patient just starts talking and the agent figures
+  out what they need.
 
-Swap RUNNER for another AgentRunner to change agent frameworks; swap the renderer
-(or this whole file) to change UIs. The contract in src/core is the only glue.
+The hooks build a `RunOptions` from settings, ask the `AgentRunner` for the event
+stream and hand it to the `ChainlitTurnRenderer`. They never import Pydantic AI.
 """
 
-from typing import Any, Optional
+from __future__ import annotations
 
-import chainlit as cl
-from chainlit.data.sql_alchemy import SQLAlchemyDataLayer
+import pathlib
+import sys
 
-from src.agent import PydanticAIRunner
-from src.core import ConversationTurn, RunOptions
-from src.ui.database import DATABASE_URL, init_db
-from src.ui.renderer import (
+# parents[2] == repo root (this file is src/ui/app.py); needed for `import src.*`.
+_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from typing import Any  # noqa: E402
+
+import chainlit as cl  # noqa: E402
+
+from src.agent import OrchestratorRunner  # noqa: E402
+from src.config import get_settings  # noqa: E402
+from src.core import ConversationTurn, RunOptions  # noqa: E402
+from src.logging_setup import setup_logging  # noqa: E402
+from src.orchestration import OrchestrationState  # noqa: E402
+from src.ui.renderer import (  # noqa: E402
     ChainlitTurnRenderer,
-    build_chat_profiles,
+    accumulate_usage,
     ensure_files_dir,
-    session_stats_element,
     settings_panel,
+    update_usage_sidebar,
 )
 
-# The single producer. This is the ONLY agent-framework reference in the UI layer.
-RUNNER = PydanticAIRunner()
+# Console logging for the agent flow (level via LOG_LEVEL env; default INFO).
+setup_logging()
+
+# The runner is stateless. Per-conversation agentic state lives in the session:
+# - OrchestrationState: patient_id, sticky-routing lock, 3 isolated LLM histories
+# - transcript: cross-agent plain-text memory (not the raw Pydantic AI logs)
+_runner = OrchestratorRunner()
+
+# Health-center greeting. Shown before the patient writes anything (so before we
+# know their language); kept short and bilingual. From the first message on, the
+# agent mirrors the patient's language.
+GREETING = (
+    "Hola, soy el asistente virtual de la clinica. Puedo ayudarte a **agendar "
+    "citas**, **renovar medicamentos**, resolver **dudas de cobertura o costos** "
+    "y gestionar **consultas para el mismo dia**. Para verificar tu identidad, "
+    "por favor comparteme tu **nombre completo**, **telefono** y **numero de "
+    "identificacion**.\n\n"
+    "Hi, I'm the clinic's virtual assistant. I can help you **book appointments**, "
+    "**refill medications**, answer **coverage or cost questions** and handle "
+    "**same-day visits**. To verify your identity, please share your **full name**, "
+    "**phone number** and **identification number**."
+)
 
 
-# ===========================================================================
-# Data layer + auth (persistence and resumable, per-user sessions)
-# ===========================================================================
-@cl.data_layer
-def get_data_layer() -> Any:
-    return SQLAlchemyDataLayer(conninfo=DATABASE_URL)
-
-
-@cl.password_auth_callback
-async def auth_callback(username: str, password: str) -> Optional[cl.User]:
-    return cl.User(identifier=username or "demo", metadata={"role": "user"})
-
-
-# Model picker is built from whatever models the runner advertises.
-@cl.set_chat_profiles
-async def chat_profiles() -> list[cl.ChatProfile]:
-    return build_chat_profiles(RUNNER.models)
-
-
-@cl.set_starters
-async def set_starters() -> list[cl.Starter]:
-    return [
-        cl.Starter(
-            label="🧮 Riddle (reasoning)",
-            message="A bat and a ball cost $1.10 in total. The bat costs $1.00 more "
-            "than the ball. How much does the ball cost? Reason carefully.",
-        ),
-        cl.Starter(
-            label="🔧 Time + dice (tools)",
-            message="What time is it in Madrid right now? And roll me a 20-sided die.",
-        ),
-        cl.Starter(
-            label="🌦️ Weather table",
-            message="Give me the weather for Bogotá and Tokyo and compare them in a Markdown table.",
-        ),
-        cl.Starter(
-            label="📊 Rich formatting",
-            message="Show me an answer with a heading, a list, a table, a Python code block and a block quote.",
-        ),
-    ]
-
-
-# ===========================================================================
-# Per-session state helpers
-# ===========================================================================
 def _default_settings() -> dict[str, Any]:
-    return {"reasoning_effort": "low", "temperature": 0.7, "debug": False}
-
-
-def _default_model() -> str:
-    for m in RUNNER.models:
-        if m.is_default:
-            return m.id
-    return RUNNER.models[0].id
-
-
-def _selected_model() -> str:
-    return cl.user_session.get("chat_profile") or _default_model()
-
-
-def _new_stats(model: str) -> dict[str, Any]:
+    s = get_settings()
     return {
-        "model": model,
-        "total_tokens": 0,
-        "total_reasoning_tokens": 0,
-        "total_cost": 0.0,
-        "n_messages": 0,
-        "n_tool_calls": 0,
+        "reasoning_effort": s.reasoning_effort,
+        "temperature": s.temperature,
+        "debug": False,
     }
 
 
-def _get_stats() -> dict[str, Any]:
-    """Get the session stats, initializing them if missing.
-
-    Defensive: with `chainlit run -w`, a code change reloads the server and
-    wipes user_session without re-firing on_chat_start, so callbacks must not
-    assume the session was bootstrapped."""
-    stats = cl.user_session.get("stats")
-    if stats is None:
-        stats = _new_stats(_selected_model())
-        cl.user_session.set("stats", stats)
-    return stats
+def _options() -> RunOptions:
+    s = {**_default_settings(), **(cl.user_session.get("settings") or {})}
+    # The model is fixed (no in-UI picker): always the one configured in LLM_MODEL.
+    return RunOptions(
+        model=get_settings().llm_model,
+        reasoning_effort=s["reasoning_effort"],
+        temperature=float(s["temperature"]),
+    )
 
 
-async def _show_sidebar() -> None:
-    """Render the cumulative-stats panel and (re)open it.
-
-    Chainlit's ElementSidebar has no header toggle, so once the user closes it
-    only the server can reopen it. We therefore re-open it every turn (with a
-    per-turn `key` so the content actually refreshes) — this keeps the panel
-    reachable instead of disappearing for the rest of the chat."""
-    ensure_files_dir()
-    stats = _get_stats()
-    element = session_stats_element(stats)
-    await cl.ElementSidebar.set_title("📊 Session metrics (running totals)")
-    await cl.ElementSidebar.set_elements([element], key=f"stats-{stats['n_messages']}")
-
-
-# ===========================================================================
-# Lifecycle
-# ===========================================================================
 @cl.on_chat_start
 async def on_chat_start() -> None:
     ensure_files_dir()
-    await init_db()
-    cl.user_session.set("history", [])  # list[ConversationTurn]
     cl.user_session.set("settings", _default_settings())
-    cl.user_session.set("stats", _new_stats(_selected_model()))
+    # patient_id starts unknown: the agent's Identification step collects it.
+    cl.user_session.set("orchestration", OrchestrationState())
+    # Rolling plain-text conversation, used as cross-agent memory (injected into
+    # every agent's prompt). Kept here in the session; no DB persistence.
+    cl.user_session.set("transcript", [])
+    # Cumulative token/cost totals for the whole session (shown in the sidebar).
+    cl.user_session.set("usage_totals", {})
     await settings_panel(_default_settings())
-    await _show_sidebar()
+    await update_usage_sidebar({})
+    await cl.Message(content=GREETING).send()
 
 
 @cl.on_settings_update
 async def on_settings_update(settings: dict[str, Any]) -> None:
-    merged = {**_default_settings(), **cl.user_session.get("settings", {}), **settings}
-    merged["temperature"] = float(merged["temperature"])
+    merged = {**_default_settings(), **(cl.user_session.get("settings") or {}), **settings}
     cl.user_session.set("settings", merged)
 
 
-@cl.on_chat_resume
-async def on_chat_resume(thread: dict[str, Any]) -> None:
-    ensure_files_dir()
-    cl.user_session.set("settings", _default_settings())
-    cl.user_session.set("stats", _new_stats(_selected_model()))
-
-    # Rebuild the agnostic history from persisted user/assistant messages.
-    history: list[ConversationTurn] = []
-    for step in thread.get("steps", []):
-        stype, content = step.get("type"), step.get("output") or ""
-        if stype == "user_message" and content:
-            history.append(ConversationTurn(role="user", content=content))
-        elif stype == "assistant_message" and content:
-            history.append(ConversationTurn(role="assistant", content=content))
-    cl.user_session.set("history", history)
-
-    await settings_panel(cl.user_session.get("settings"))
-    await _show_sidebar()
-
-
-# ===========================================================================
-# One turn: pipe the producer's event stream into the consumer
-# ===========================================================================
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
     ensure_files_dir()
-    settings = cl.user_session.get("settings", _default_settings())
-    history: list[ConversationTurn] = cl.user_session.get("history", [])
+    state: OrchestrationState = cl.user_session.get("orchestration") or OrchestrationState()
+    transcript: list[ConversationTurn] = cl.user_session.get("transcript") or []
+    options = _options()
+    debug = bool((cl.user_session.get("settings") or {}).get("debug"))
 
-    options = RunOptions(
-        model=_selected_model(),
-        reasoning_effort=settings["reasoning_effort"],
-        temperature=settings["temperature"],
-    )
+    renderer = ChainlitTurnRenderer(debug=debug)
+    # The runner mutates `state` in place (identity, Sticky-Routing lock + isolated
+    # histories); the `transcript` is the cross-agent memory woven into prompts.
+    await renderer.consume(_runner.run(message.content, transcript, options, state))
+    cl.user_session.set("orchestration", state)
 
-    # The whole turn: producer -> contract -> consumer.
-    renderer = ChainlitTurnRenderer(debug=settings.get("debug", False))
-    metrics = await renderer.consume(RUNNER.run(message.content, history, options))
+    # Grow the rolling transcript with this exchange (memory for the next turns).
+    transcript.append(ConversationTurn(role="user", content=message.content))
+    transcript.append(ConversationTurn(role="assistant", content=renderer.answer_text))
+    cl.user_session.set("transcript", transcript)
 
-    # Append this turn to the agnostic history (the only "memory").
-    history = history + [
-        ConversationTurn(role="user", content=message.content),
-        ConversationTurn(role="assistant", content=renderer.answer_text),
-    ]
-    cl.user_session.set("history", history)
-
-    # Update cumulative session stats from the turn's metrics.
-    if metrics is not None:
-        stats = _get_stats()
-        stats["model"] = metrics.model
-        stats["total_tokens"] += metrics.usage.total_tokens
-        stats["total_reasoning_tokens"] += metrics.usage.reasoning_tokens
-        stats["total_cost"] += metrics.cost.total_usd
-        stats["n_messages"] += 1
-        stats["n_tool_calls"] += metrics.tool_calls
-        cl.user_session.set("stats", stats)
-        await _show_sidebar()
+    # Accumulate this turn's tokens/cost into the session totals and refresh the
+    # sidebar.
+    if renderer.metrics is not None:
+        totals = accumulate_usage(cl.user_session.get("usage_totals") or {}, renderer.metrics)
+        cl.user_session.set("usage_totals", totals)
+        await update_usage_sidebar(totals)
