@@ -1,19 +1,25 @@
-**/.git
-**/.gitignore
-**/.venv
-**/__pycache__
-**/*.pyc
-**/*.pyo
-**/*.pyd
-.Python
-env/
-venv/
+# Keep the build context lean and avoid leaking local state into the image.
+.git
+.gitignore
+.venv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
 .env
-.env.*
+.env.local
+
+# Local persisted state must never end up in the image.
+data/
+storage/
+.files/
+
+# Tests and editor config are not needed at runtime.
+tests/
+test-results/
+playwright-report/
 .vscode/
-.idea/
-.devcontainer/
-Dockerfile
-docker-compose.yml
-Makefile
 README.md

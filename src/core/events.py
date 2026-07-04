@@ -1,4 +1,4 @@
-"""The agent → UI event contract.
+"""The agent -> UI event contract.
 
 This is THE decoupling point. A producer (any agent) emits an async stream of
 these events; a consumer (any UI) renders them. Neither side imports the other.
@@ -10,10 +10,11 @@ JavaScript/React consumer can ``switch (event.type)`` over the same JSON.
 Lifecycle of a typical turn:
 
     RunStarted
+    (AgentStarted)?                                           # which sub-agent acts
     (ReasoningStarted, ReasoningDelta*, ReasoningFinished)?   # may repeat
-    (ToolStarted, ToolFinished)*                              # zero or more
-    TextDelta*                                                # the answer
-    RunFinished(metrics)
+    (ToolStarted, ToolFinished)*                              # MCP / tool calls
+    (Handoff | Escalation | MilestoneCard)*                   # orchestration UI
+    RunFinished(metrics)                                      # answer + cost
 """
 
 from __future__ import annotations
@@ -46,7 +47,8 @@ class ReasoningFinished(BaseModel):
 
 
 class TextDelta(BaseModel):
-    """A chunk of the visible answer (drives the "typing" effect)."""
+    """Chunk of visible answer text. Unused in the clinic flow: we emit the final
+    answer only in RunFinished to avoid racing the structured DTO reply."""
 
     type: Literal["text_delta"] = "text_delta"
     delta: str
@@ -57,8 +59,8 @@ class ToolStarted(BaseModel):
     call_id: str
     name: str
     args: Any = None
-    # How the tool is exposed; lets the UI badge MCP tools differently.
-    transport: Literal["native", "mcp"] = "native"
+    # The logical "server" the tool belongs to (our tools mimic MCP grouping).
+    server: str = "local"
 
 
 class ToolFinished(BaseModel):
@@ -81,6 +83,59 @@ class RunFailed(BaseModel):
     error: str
 
 
+# --- Orchestration-visibility events (multi-agent routing) ------------------
+# These make the otherwise-invisible orchestration legible in the UI: who we are
+# talking to, when control is handed from one agent to another, and exactly what
+# context travels across that hand-off.
+class AgentStarted(BaseModel):
+    """A given agent (identification / triage / a specialist) starts acting this
+    turn. The UI uses it to label the reasoning/tool steps that follow."""
+
+    type: Literal["agent_started"] = "agent_started"
+    agent: str
+
+
+class PatientIdentified(BaseModel):
+    """Front desk established who we are talking to (replaces the login)."""
+
+    type: Literal["patient_identified"] = "patient_identified"
+    patient_id: str
+
+
+class Handoff(BaseModel):
+    """Control moves to a specialist: either a fresh classification (Context
+    Seeding) or resuming a locked specialist (Sticky Routing). ``context`` is the
+    exact text handed to the specialist."""
+
+    type: Literal["handoff"] = "handoff"
+    source: str
+    target: str
+    intent: str | None = None
+    mode: Literal["classified", "sticky"] = "classified"
+    context: str = ""
+    patient_id: str | None = None
+
+
+class Escalation(BaseModel):
+    """Warm hand-off to a human (nurse/front desk)."""
+
+    type: Literal["escalation"] = "escalation"
+    source: str
+    reason: str
+    context_summary: str = ""
+    patient_id: str | None = None
+
+
+class MilestoneCard(BaseModel):
+    """A rich, inline UI card for a key moment (patient identified, appointment
+    booked, refill approved, cost estimated). ``kind`` selects the React element;
+    ``props`` are its data."""
+
+    type: Literal["milestone_card"] = "milestone_card"
+    kind: Literal["patient", "appointment", "refill", "cost", "escalation"]
+    props: dict[str, Any] = Field(default_factory=dict)
+
+
 # Discriminated union: consumers switch on `.type`. `Annotated[..., Field(
 # discriminator="type")]` also makes Pydantic able to parse raw JSON back into
 # the right class (handy when the producer lives behind a network boundary).
@@ -95,6 +150,11 @@ AgentEvent = Annotated[
         ToolFinished,
         RunFinished,
         RunFailed,
+        AgentStarted,
+        PatientIdentified,
+        Handoff,
+        Escalation,
+        MilestoneCard,
     ],
     Field(discriminator="type"),
 ]

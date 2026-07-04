@@ -1,91 +1,38 @@
-# Byte-compiled / optimized / DLL files
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
-
-# C extensions
-*.so
-
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
-
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
 .pytest_cache/
-cover/
+.ruff_cache/
+.mypy_cache/
 
-# Environments
+# Virtualenv / uv
+.venv/
+uv.lock.bak
+
+# Environment
 .env
-.env.*
-!.env.example
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
+.env.local
 
-# macOS
-.DS_Store
-.AppleDouble
-.LSOverride
-
-# Icon must end with two \r
-Icon
-
-# Thumbnails
-._*
-
-# Files that might appear in the root of a volume
-.DocumentRevisions-V100
-.fseventsd
-.Spotlight-V100
-.TemporaryItems
-.Trashes
-.VolumeIcon.icns
-.com.apple.timemachine.donotpresent
-
-# IDEs
-.idea/
-*.swp
-*.swo
-
-# uv
-.uv/
-
-db_data/
-# Keep .chainlit/config.toml under version control (it defines cot="full",
-# layout, theme...). Ignore only the auto-generated translations/.files.
+# Chainlit
 .chainlit/translations/
-.files
+.files/
+chainlit.md
+
+# Local element storage (binary uploads persisted by the storage adapter).
+# Lives under public/ so Chainlit can serve it; keep the dir, ignore contents.
+public/uploads/
+
+# Postgres persistent data (bind-mounted by docker-compose)
+data/postgres/
+
+# Playwright
+test-results/
+playwright-report/
+.cache/
+
+# OS / editor
+.DS_Store
+*.log
+
+# NOTE: .vscode is intentionally NOT ignored (we ship a launcher).

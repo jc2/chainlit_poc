@@ -7,6 +7,11 @@ Import everything you need from here:
 
 from src.core.events import (
     AgentEvent,
+    AgentStarted,
+    Escalation,
+    Handoff,
+    MilestoneCard,
+    PatientIdentified,
     ReasoningDelta,
     ReasoningFinished,
     ReasoningStarted,
@@ -32,6 +37,11 @@ __all__ = [
     "ToolFinished",
     "RunFinished",
     "RunFailed",
+    "AgentStarted",
+    "PatientIdentified",
+    "Handoff",
+    "Escalation",
+    "MilestoneCard",
     # metrics
     "TokenUsage",
     "CostBreakdown",

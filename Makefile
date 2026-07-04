@@ -1,25 +1,60 @@
-.PHONY: up down build logs list-models db-up db-init clean-db
+# Handy commands for the Chainlit POC.
+# Usage: `make <target>`. Run `make help` to list everything.
 
-db-up:
-	docker compose up -d db pgweb
+COMPOSE := docker compose
+APP_TARGET := src/ui/app.py
 
-db-init:
-	PYTHONPATH=. uv run python scripts/db_init.py
+.DEFAULT_GOAL := help
+.PHONY: help install run up down logs ps clean test test-unit test-integration test-view test-install
 
-up:
-	docker compose up -d
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
-down:
-	docker compose down -v
+## ----------------------------------------------------------------------------
+## Local (host) workflow
+## ----------------------------------------------------------------------------
 
-clean-db:
-	rm -rf ./db_data
+install: ## Create the venv and install all dependencies (uv)
+	uv sync
 
-build:
-	docker compose up -d --build
+run: ## Run the app locally with hot reload
+	PYTHONPATH=. uv run chainlit run $(APP_TARGET) -w
 
-logs:
-	docker compose logs -f
+## ----------------------------------------------------------------------------
+## Docker workflow
+## ----------------------------------------------------------------------------
 
-list-models:
-	PYTHONPATH=. uv run python scripts/list_models.py
+up: ## Build and start the app in the background
+	$(COMPOSE) up -d --build
+
+down: ## Stop and remove containers
+	$(COMPOSE) down
+
+logs: ## Tail logs from all services
+	$(COMPOSE) logs -f
+
+ps: ## Show service status
+	$(COMPOSE) ps
+
+clean: ## Stop containers and remove the locally built image
+	$(COMPOSE) down --rmi local --remove-orphans
+
+## ----------------------------------------------------------------------------
+## Tests
+## ----------------------------------------------------------------------------
+
+test-install: ## Install the Playwright Chromium browser
+	uv run playwright install chromium
+
+test: ## Run all tests (unit + integration; integration auto-skips without a key)
+	PYTHONPATH=. uv run pytest -v
+
+test-unit: ## Run only unit tests (no network, no cost)
+	PYTHONPATH=. uv run pytest tests/unit -v
+
+test-integration: ## Run only integration tests (live API + MCP; cost $)
+	PYTHONPATH=. uv run pytest tests/integration -v
+
+test-view: ## Watch the e2e UI tests in a real browser, slowly, pausing at each end ($)
+	PYTHONPATH=. uv run pytest tests/integration/test_ui_e2e.py -v --headed --slowmo 2000

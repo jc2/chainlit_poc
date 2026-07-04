@@ -1,174 +1,231 @@
-# 🧠 Reasoning Lab — Chainlit POC
+# Chainlit POC — Clinic Virtual Assistant
 
-A POC that **pushes Chainlit's capabilities** as a chat front-end for a
-[Pydantic AI](https://ai.pydantic.dev) agent. The goal is to **make visible**
-what a chatbot normally hides: the model's reasoning, the tools it uses, the
-tokens, the cost in money, and the internals of every call.
+A proof of concept for a **health-clinic customer-service channel** built with
+[Chainlit](https://docs.chainlit.io) and a **multi-agent orchestration** layer.
+The patient talks freely (no login); agents identify them against an EHR, triage
+intent, and route to specialists that call **real MCP tools** on EHREngine.
 
-> Default model: `vertex/gemini-3.1-pro-preview` through a **LiteLLM proxy**
-> (OpenAI-compatible). Text + voice input. No fancy memory: every turn re-sends
-> the whole history to the agent.
+The UI consumes a framework-agnostic `AgentEvent` stream — it never imports
+Pydantic AI. Swap Chainlit for SSE/React and the agent side stays the same.
 
-## Capabilities → how they're implemented
+> Stack: Chainlit · Pydantic AI · LiteLLM proxy (Headroom) · EHREngine MCP · Python 3.13 (uv) · Docker · Make · Playwright
 
-| What you see in the UI | How |
-|---|---|
-| 🧠 **Live reasoning** (collapsible, streaming) | `agent.iter()` → `ThinkingPartDelta` → `cl.Step(type="llm")` + `cot="full"` |
-| ✍️ **"Typing" / streamed text** | `TextPartDelta` → `cl.Message.stream_token()` |
-| 🔧 **Tools used** (input + output) | `FunctionToolCall/ResultEvent` → `cl.Step(type="tool")` |
-| 📊 **Tokens & USD cost** (donut widget) | `run.usage` + `src/agent/pricing.py` → `cl.CustomElement` (`UsageCard.jsx`) |
-| 📈 **Session metrics** (side panel) | `cl.ElementSidebar` + `SessionStats.jsx` |
-| 🐞 **Debug** (internals JSON) | `cl.Step(type="run")` with `usage`, costs and `x-litellm-*` headers |
-| 💾 **Persistent / resumable sessions** | `SQLAlchemyDataLayer` (Postgres) + auth + `@cl.on_chat_resume` |
-| 🤖 **Model picker** | `@cl.set_chat_profiles` → per-turn `agent.iter(model=...)` override |
-| 🎙️ **Voice input** | browser Web Speech API (`public/voice.js`) → composer |
-| ⚙️ **Live controls** | `cl.ChatSettings` (reasoning effort, temperature, debug) |
+---
 
-## Architecture — decoupled producer / contract / consumer
+## What it does
 
-The agent and the UI never touch each other. A **producer** turns a message into
-an async stream of events; a **consumer** renders that stream. The only shared
-thing is the contract in `src/core`. Swap either side independently.
+| Capability | How |
+| --- | --- |
+| Patient identification | Front-desk agent collects demographics → `identify_patient` via EHR MCP |
+| Intent routing | Triage agent classifies into scheduling, refill, billing, same-day sick |
+| Specialist flows | Each intent has a dedicated agent with scoped MCP tools |
+| Visible reasoning | Extended thinking streamed into collapsible steps |
+| Tool transparency | MCP calls shown as Chainlit tool steps |
+| Milestone cards | React cards for patient verified, appointment booked, refill approved, cost estimate |
+| Session usage | Cumulative token/cost sidebar (`SessionUsageCard`) |
+| Voice input | Browser Web Speech API (`public/voice.js`) |
 
-```
-                       ┌──────────────────────────────────────────┐
-   user message ─────► │  PRODUCER  (src/agent)                     │
-                       │  AgentRunner.run() -> AsyncIterator[Event] │
-                       │  PydanticAIRunner: agent.iter() → events   │
-                       └─────────────────────┬────────────────────-┘
-                                             │  AgentEvent stream
-                            ┌────────────────▼─────────────────┐
-                            │  CONTRACT  (src/core) — Pydantic, │
-                            │  JSON-serializable, no deps:      │
-                            │  RunStarted · ReasoningDelta ·    │
-                            │  TextDelta · Tool{Started,Finished}│
-                            │  · RunFinished(TurnMetrics)       │
-                            └────────────────┬─────────────────┘
-                                             │  consumed by
-                       ┌─────────────────────▼────────────────────┐
-   Chainlit UI ◄────── │  CONSUMER  (src/ui)                       │
-                       │  ChainlitTurnRenderer.consume(stream)     │
-                       │  → reasoning step · tools · UsageCard     │
-                       └───────────────────────────────────────────┘
+There is **no login**, **no chat persistence**, and **no model picker** — the
+model is fixed via `LLM_MODEL` in `.env`.
 
-   src/ui/app.py = thin wiring: renderer.consume(RUNNER.run(msg, history, options))
-```
+---
 
-Dependencies point one way: `agent → core ← ui`. `agent` never imports
-`chainlit`; `ui` never imports `pydantic_ai`. To change the **agent framework**,
-write a new `AgentRunner` (e.g. `LangChainRunner`) — the UI is untouched. To
-change the **frontend** (say, React over SSE), write a new consumer of the same
-JSON events — the agent is untouched.
-
-```
-Browser ──► Chainlit (src/ui/app.py) ──► PydanticAIRunner ──► Pydantic AI Agent
-                  │                                               ├─ tools (src/agent/tools.py)
-                  └─ Data Layer (Postgres)                        └─ cost hook (src/agent/pricing.py)
-                                                          LiteLLM proxy (localhost:4000)
-```
-
-## Run it
-
-Requirements: `uv`, Docker (for Postgres) and a reachable **LiteLLM** proxy.
-
-```bash
-uv sync                                   # 1. deps (Python 3.13)
-cp .env.example .env                      # 2. set POC_API_KEY (model already set)
-make db-up                                # 3. Postgres + pgweb (:8081) for persistence
-PYTHONPATH=. uv run chainlit run src/ui/app.py -w --port 8001   # 4. run
-# open http://localhost:8001  (login: any username/password)
-```
-
-Handy: `make list-models` (list the proxy's models) ·
-`PYTHONPATH=. uv run python scripts/smoke_reasoning.py` (smoke test that verifies
-reasoning + tool events arrive while streaming).
-
-## What to ask — getting the most out of it
-
-Try these to exercise each capability:
-
-**Reasoning (watch the 🧠 step).** Riddles and logic puzzles make the model think:
-- `A bat and a ball cost $1.10. The bat is $1.00 more than the ball. How much is the ball?`
-- `I have 3 boxes; one has 2 coins, the others 1 each. If I remove a box at random, what's the expected number of coins left? Reason it out.`
-- Bump **Reasoning effort** to `high` in ⚙️ and re-ask to see more thinking tokens.
-
-**Tools (watch the 🔧 steps).** The agent has 4 fake, local tools:
-- `What time is it in Tokyo and in Madrid?` → `current_time`
-- `Roll three 20-sided dice and add them up` → `roll_dice` + `calculator`
-- `What's the weather in Bogotá vs Oslo? Put it in a table` → `fake_weather`
-- `What is (345 * 89) / 4.5?` → `calculator`
-
-**Tokens & cost.** Ask the same question, then switch the **model** (top selector)
-from *Gemini 3.1 Pro* to *Gemini 3.5 Flash* and compare the UsageCard cost/latency.
-
-**Rich formatting.** `Show a heading, a list, a table, a Python code block and a quote.`
-
-**Debug.** Turn on **Debug mode** in ⚙️, ask anything, and expand the 🐞 step to see
-the raw `usage`, the computed cost and the proxy's `x-litellm-*` headers.
-
-**Voice.** Click the 🎙️ mic next to the send button and dictate your message
-(browser speech recognition; works best in Chrome).
-
-**Persistence.** Reload or pick a past chat from the left history — the context is
-restored.
-
-## How to read this project
-
-This is a **Ports & Adapters** (a.k.a. *hexagonal*) layout: a small, pure
-**contract** in the middle, with an agent **adapter** that produces events on one
-side and a UI **adapter** that consumes them on the other. Read it in this order:
-
-1. **The contract first — [`src/core/`](src/core/).** This is the whole
-   vocabulary the two sides share. Start with `events.py` (the `AgentEvent`
-   types — reasoning, text, tools, finish) and skim `metrics.py` / `session.py`.
-   Everything else only *produces* or *consumes* these objects.
-
-2. **One producer — [`src/agent/pydantic_runner.py`](src/agent/pydantic_runner.py).**
-   See how Pydantic AI's `agent.iter()` events (`ThinkingPartDelta`,
-   `FunctionToolCallEvent`, …) get translated into the generic `AgentEvent`
-   stream. This is the only file that knows Pydantic AI exists.
-
-3. **One consumer — [`src/ui/renderer.py`](src/ui/renderer.py).** The `match ev:`
-   block is the mirror image: each `AgentEvent` becomes a Chainlit `Step` or
-   widget. This is the only file (besides `app.py`) that knows Chainlit exists.
-
-4. **The wiring — [`src/ui/app.py`](src/ui/app.py).** ~10 meaningful lines that
-   connect a producer to a consumer: `renderer.consume(RUNNER.run(...))`, plus
-   the Chainlit lifecycle callbacks.
-
-**The golden rule:** arrows point inward to `core`. `agent/` never imports
-`chainlit`; `ui/` never imports `pydantic_ai` (the tests in `tests/test_runner.py`
-and `tests/test_ui_helpers.py` lean on this). Break that and you've re-coupled
-the two halves.
-
-**Mental model:** `core` = the *language*, `agent` = the *mouth* (produces it),
-`ui` = the *ears* (consumes it). To swap a framework on either side, you rewrite
-only that side — that's the whole point of the split.
-
-## Layout
+## Architecture
 
 ```
 src/
-  core/                    # THE CONTRACT — pure Pydantic, no project deps
-    events.py              #   AgentEvent union (the protocol; each has a `type`)
-    metrics.py             #   TokenUsage · CostBreakdown · TurnMetrics
-    session.py             #   ConversationTurn · RunOptions · ModelInfo
-  agent/                   # PRODUCER — knows Pydantic AI, never Chainlit
-    runner.py              #   AgentRunner ABC (the port a producer fulfills)
-    pydantic_runner.py     #   PydanticAIRunner: agent.iter() → events
-    pydantic_agent.py      #   the concrete agent: model, settings
-    tools.py               #   the chat's callable functions (fake, local)
-    pricing.py             #   token usage → USD + proxy metadata capture
-  ui/                      # CONSUMER — knows Chainlit, never Pydantic AI
-    app.py                 #   `chainlit run` entrypoint + wiring
-    renderer.py            #   AgentEvent stream → Steps/widgets + UI helpers
-    database.py            #   SQLAlchemy data layer (session persistence)
-public/
-  elements/*.jsx           # React widgets (UsageCard donut, SessionStats panel)
-  voice.js                 # voice-input button (Web Speech API)
-.chainlit/config.toml      # cot="full", dark theme, wide layout, custom JS/CSS
-tests/                     # one file per layer (see test_*.py)
+├── core/                   # AgentEvent contract (producer ↔ consumer seam)
+├── agent/
+│   ├── runner.py           #   AgentRunner ABC
+│   ├── orchestrator_runner.py  #   production adapter: orchestration → events
+│   ├── llm.py              #   LiteLLM proxy model + settings (shared by all agents)
+│   └── pricing.py          #   token cost estimation
+├── orchestration/          # Multi-agent core (deterministic router + LLM agents)
+│   ├── orchestrator.py     #   run_turn(): identification → triage → specialist
+│   ├── identification_agent.py
+│   ├── triage_agent.py
+│   ├── specialists.py
+│   ├── streaming.py        #   Pydantic AI graph → AgentEvent
+│   ├── contracts.py        #   structured output DTOs (A2A pattern)
+│   ├── mcp.py              #   EHREngine MCPToolset + X-Patient-Id header
+│   └── context_assembler.py
+├── ui/
+│   ├── app.py              #   Chainlit entrypoint
+│   └── renderer.py         #   AgentEvent → Chainlit UI
+└── config.py
 ```
 
-> Note: cost is **computed** from tokens (prices calibrated against the proxy's real
-> `x-litellm-response-cost` header) because that header is empty while streaming.
+```mermaid
+flowchart TB
+    subgraph UI
+        APP[app.py]
+        REN[renderer.py]
+    end
+
+    subgraph Agent
+        OR[OrchestratorRunner]
+    end
+
+    subgraph Orch["orchestration/"]
+        RT[orchestrator.py]
+        AGENTS[identification · triage · specialists]
+        ST[streaming.py]
+    end
+
+    subgraph External
+        CL[Chainlit]
+        EHR[(EHREngine MCP)]
+        LLM[LiteLLM proxy]
+    end
+
+    CL --> APP --> OR --> RT --> AGENTS --> ST
+    ST --> EHR
+    ST --> LLM
+    ST --> REN --> CL
+```
+
+### Key agentic patterns
+
+1. **Deterministic orchestrator** — Python (not an LLM) decides which agent runs
+   and branches on typed DTOs (`isinstance`), not parsed text.
+2. **Structured outputs** — every agent returns a Pydantic model; the
+   `patient_reply` field carries the user-facing text in their language.
+3. **Sticky routing** — once a specialist owns the session, triage is skipped until
+   the flow completes or escalates.
+4. **Context isolation** — identification, triage and specialist each keep a
+   separate Pydantic AI message history; a plain-text `transcript` provides
+   cheap cross-agent memory.
+5. **Zero-trust patient id** — `X-Patient-Id` is set on the MCP HTTP header, not
+   passed as an LLM argument.
+
+---
+
+## Prerequisites
+
+- [uv](https://docs.astral.sh/uv/) (`brew install uv`)
+- Python 3.13 (`uv python install 3.13`)
+- **LiteLLM API key** — token accepted by the Headroom proxy (`LITELLM_API_KEY` in `.env`)
+- **EHREngine MCP** running locally (default `http://127.0.0.1:8010/mcp`)
+- `make`
+
+---
+
+## Quick start
+
+```bash
+cp .env.example .env
+# Edit .env: set LITELLM_API_KEY and LITELLM_PROXY_URL
+make install
+make run          # hot reload at http://localhost:8000
+```
+
+With Docker:
+
+```bash
+cp .env.example .env
+# set LITELLM_API_KEY
+make up           # builds and starts the app container
+make logs
+make down
+```
+
+Open the chat and share your **full name**, **phone number** and **ID number**
+to get identified. Then ask for appointments, refills, billing questions, or
+same-day sick visits.
+
+### Example prompts
+
+| Intent | Try |
+| --- | --- |
+| Scheduling | `I'd like to book a cardiology appointment next week.` |
+| Refill | `I need a refill for my blood pressure medication.` |
+| Billing | `How much would a dermatology visit cost out of pocket?` |
+| Same-day sick | `I've had a fever since yesterday and need to be seen today.` |
+| Spanish | `Quiero agendar una cita con el cardiólogo.` |
+
+Tweak **reasoning effort**, **temperature** and **debug mode** from the ⚙️
+settings panel (top-right).
+
+---
+
+## EHREngine MCP
+
+Specialists call EHREngine over Streamable HTTP. The orchestrator injects the
+verified patient id as `X-Patient-Id` on every MCP request — the model cannot
+spoof it.
+
+Start EHREngine separately (see its own repo/docs). Integration tests and the
+live e2e UI tests auto-skip if the MCP port is unreachable.
+
+---
+
+## Custom UI elements
+
+React cards in `public/elements/`:
+
+| Element | When shown |
+| --- | --- |
+| `PatientCard` | Patient identified |
+| `AppointmentCard` | Appointment booked |
+| `RefillCard` | Refill approved |
+| `CostCard` | Cost estimated |
+| `SessionUsageCard` | Sidebar — cumulative session usage |
+
+---
+
+## Voice input
+
+Speech-to-text runs in the browser via the Web Speech API (`public/voice.js`).
+Click the mic next to send, speak, review the transcript, then send. No backend
+STT. Best in Chromium browsers.
+
+---
+
+## Make targets
+
+| Target | Description |
+| --- | --- |
+| `make help` | List all targets |
+| `make install` | Create venv and install deps (`uv sync`) |
+| `make run` | Run locally with hot reload |
+| `make up` | Build + start app (Docker) |
+| `make down` | Stop containers |
+| `make logs` / `make ps` | Tail logs / show status |
+| `make clean` | Stop and remove the local image |
+| `make test-install` | Install Playwright Chromium |
+| `make test-unit` | Unit tests (no network, no cost) |
+| `make test-integration` | Live API + MCP tests (costs $) |
+| `make test` | All tests (integration auto-skips without key/MCP) |
+| `make test-view` | Watch e2e UI tests in a real browser |
+
+---
+
+## Tests
+
+| Suite | What it covers |
+| --- | --- |
+| `tests/unit/` | Event contract, orchestrator routing (mocked), contracts, pricing, UI helpers |
+| `tests/integration/test_ehr_flow.py` | Live agents + EHREngine MCP |
+| `tests/integration/test_ui_e2e.py` | Playwright: full UI flows per feature |
+
+```bash
+make test-install      # one-time: Chromium for Playwright
+make test-unit         # fast, free
+make test-integration  # needs LITELLM_API_KEY + EHREngine MCP
+make test-view         # headed browser, slow-mo
+```
+
+---
+
+## Notes & limitations
+
+- Each turn calls the **LiteLLM proxy** (model `anthropic/haiku-4.5` by default) and may call **real EHR tools** —
+  both cost money (tokens + your infra).
+- Token cost in the UI is **estimated** from `src/agent/pricing.py`.
+- Chat history lives in the Chainlit **in-memory session** only; closing the
+  browser tab loses orchestration state.
+- Extended thinking forces `temperature=1` on Anthropic; the adapter handles
+  this automatically when reasoning is enabled.
+- LLM calls retry on timeout / 429 / 5xx (`LLM_MAX_RETRIES`, `LLM_RUN_TIMEOUT_S`
+  in `.env`). Tune if specialists with extended thinking need more wall clock.
+- `README` and `Makefile` assume EHREngine is started outside this repo.

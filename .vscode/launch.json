@@ -1,23 +1,63 @@
 {
-    "version": "0.2.0",
-    "configurations": [
-        {
-            "name": "Chainlit",
-            "type": "debugpy",
-            "request": "launch",
-            "module": "chainlit",
-            "args": [
-                "run",
-                "src/ui/app.py",
-                "-w",
-                "--port",
-                "8001"
-            ],
-            "console": "integratedTerminal",
-            "justMyCode": true,
-            "env": {
-                "PYTHONPATH": "${workspaceFolder}"
-            }
-        }
-    ]
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Chainlit: run app (hot reload)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "chainlit",
+      "args": ["run", "src/ui/app.py", "-w"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}/src"
+      }
+    },
+    {
+      "name": "Chainlit: run app (headless, no DB)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "chainlit",
+      "args": ["run", "src/ui/app.py", "--headless"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}/src",
+        "CHAINLIT_AUTH_SECRET": "dev-secret-change-me",
+        "DATABASE_URL": ""
+      }
+    },
+    {
+      "name": "Pytest: e2e UI (headed, slow, pauses)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": [
+        "tests/integration/test_ui_e2e.py",
+        "-v",
+        "--headed",
+        "--slowmo",
+        "2000"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env",
+      "env": { "PYTHONPATH": "${workspaceFolder}" }
+    },
+    {
+      "name": "Pytest: unit (fast, free)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["tests/unit", "-v"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": { "PYTHONPATH": "${workspaceFolder}" }
+    }
+  ]
 }

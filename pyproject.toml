@@ -1,24 +1,29 @@
 [project]
-name = "python-template-poc"
+name = "chainlit-poc"
 version = "0.1.0"
-description = "A template repository for agentic systems"
+description = "Clinic virtual assistant POC: Chainlit UI over a multi-agent orchestration (identification, triage, specialists) with EHR MCP tools and Anthropic Claude via LiteLLM proxy (Headroom) + Pydantic AI."
 readme = "README.md"
-requires-python = "==3.13.*"
+requires-python = ">=3.13,<3.14"
 dependencies = [
+    "chainlit",
     "python-dotenv",
-    "httpx",
     "pytest",
     "pytest-asyncio",
-    "pydantic-ai",
-    "chainlit",
-    "sqlalchemy",
-    "asyncpg",
-    "greenlet>=3.5.2",
+    "pytest-playwright",
+    "pydantic-ai-slim[openai,mcp]>=1.107,<2",
+    "litellm>=1.60,<2",
 ]
 
+# This is an application, not a library. Tell uv not to build/install the
+# project itself as a wheel; it should only manage the dependency venv. Imports
+# from `src` are resolved by putting `src` on PYTHONPATH (see app entrypoint,
+# Makefile and tests/conftest.py).
+[tool.uv]
+package = false
+
 [tool.pytest.ini_options]
-# Async tests run without per-test @pytest.mark.asyncio.
+testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
-    "integration: hits the live LiteLLM proxy (needs POC_API_KEY); auto-skipped if unreachable",
+    "integration: hits the live LiteLLM proxy (needs LITELLM_API_KEY); auto-skipped if unset",
 ]
