@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 from src.agent import OrchestratorRunner
 from src.config import get_settings
 from src.core import RunFinished, RunOptions, RunStarted
-from src.orchestration import OrchestrationState
+from src.orchestration import OrchestrationState, TriageIntent
 
 load_dotenv()
 
@@ -80,6 +80,45 @@ async def test_billing_flow_reaches_ehr_mcp():
     tool_events = [e for e in events if e.type == "tool_started"]
     assert tool_events, "expected at least one MCP tool call"
     assert all(e.server == "mcp://ehrengine" for e in tool_events)
+
+
+@pytest.mark.integration
+@requires_env
+async def test_topic_change_mid_flow_releases_lock_and_reroutes():
+    """Sticky-lock exit (OutOfScope): a scheduling flow left OPEN, then a refill
+    request. The locked scheduling specialist must NOT try to answer the refill;
+    the turn must show the sticky handoff into scheduling followed by a
+    re-classified handoff to REFILL (the orchestrator's re-triage)."""
+    runner = OrchestratorRunner()
+    state = OrchestrationState(patient_id="PAT-003")
+
+    # Turn 1: open a scheduling flow but keep it NON-terminal (no date picked),
+    # so the sticky lock engages on SCHEDULING.
+    await _collect(
+        runner,
+        "I'd like to book a cardiology appointment, but I haven't decided the day yet.",
+        state,
+    )
+    if state.active_intent != TriageIntent.SCHEDULING:
+        pytest.skip("scheduling flow ended in one turn; no sticky lock to exit")
+
+    # Turn 2: clear topic change while locked on SCHEDULING.
+    events = await _collect(
+        runner,
+        "Forget the appointment for now — I need a refill of my metformin.",
+        state,
+    )
+
+    assert isinstance(events[-1], RunFinished)
+    assert events[-1].answer.strip() != ""
+    handoffs = [e for e in events if e.type == "handoff"]
+    modes = [h.mode for h in handoffs]
+    assert "sticky" in modes, f"expected the sticky handoff first, got: {handoffs}"
+    assert any(
+        h.mode == "classified" and h.intent == TriageIntent.REFILL.value for h in handoffs
+    ), f"expected an OutOfScope re-route to REFILL, got: {handoffs}"
+    # The stale scheduling lock must be gone (either refill lock or released).
+    assert state.active_intent != TriageIntent.SCHEDULING
 
 
 @pytest.mark.integration

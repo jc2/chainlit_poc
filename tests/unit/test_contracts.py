@@ -12,6 +12,7 @@ from src.orchestration.contracts import (
     IdentificationOutput,
     NeedMoreInfo,
     NeedsHumanEscalation,
+    OutOfScope,
     PatientIdentified,
     RefillApproved,
     RefillOutput,
@@ -82,4 +83,14 @@ def test_unions_admit_their_members():
             NeedsHumanEscalation,
             AppointmentBooked,
             NeedMoreInfo,
+            OutOfScope,
         } or member.__name__ == "SlotsOffered"
+
+
+def test_every_specialist_union_admits_out_of_scope():
+    # The Sticky-Routing exit: every specialist can signal a topic change so the
+    # orchestrator releases the lock and re-triages (identification/triage don't:
+    # they run before any lock exists).
+    for union in (SchedulingOutput, RefillOutput, BillingOutput, ClinicalTriageOutput):
+        assert OutOfScope in union.__args__
+    assert OutOfScope not in IdentificationOutput.__args__

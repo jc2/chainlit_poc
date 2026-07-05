@@ -8,7 +8,8 @@ Key patterns:
 1. Identification first: there is no login. While the session has no patient_id,
    the front-desk Identification agent runs until the patient identifies.
 2. Sticky Routing: once a specialist is invoked, the session "sticks" to it until
-   it emits a terminal state.
+   it emits a terminal state -- or signals ``OutOfScope`` (a topic change), which
+   releases the lock and re-triages the same message.
 3. Context Isolation: identification, triage and specialist keep SEPARATE
    histories; none sees the others' transcript.
 4. A2A: the orchestrator never parses raw strings -- it branches on the TYPE of
@@ -23,9 +24,8 @@ Ported from jc2/health-tech, minus the RPM branch, plus the identification step.
 
 from __future__ import annotations
 
-import ast
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
@@ -40,6 +40,7 @@ from src.orchestration.contracts import (
     BillingInfo,
     NeedMoreInfo,
     NeedsHumanEscalation,
+    OutOfScope,
     PatientIdentified,
     RefillApproved,
     RefillDenied,
@@ -59,6 +60,14 @@ from src.orchestration.specialists import (
 )
 from src.logging_setup import get_logger
 from src.orchestration.streaming import TurnContext
+from src.orchestration.tool_results import coerce_dict
+from src.orchestration.triage_agent import (
+    TriageResult,
+    looks_like_billing_question,
+    process_triage_message,
+)
+
+log = get_logger(__name__)
 
 
 def _ehr_url(path: str) -> str:
@@ -70,9 +79,6 @@ def _ehr_url(path: str) -> str:
         return path
     parsed = urlparse(get_settings().ehr_mcp_url)
     return f"{parsed.scheme}://{parsed.netloc}{path}"
-from src.orchestration.triage_agent import TriageResult, looks_like_billing_question, process_triage_message
-
-log = get_logger(__name__)
 
 # Bilingual block message shown when an identified patient already has an open
 # escalation case: deterministic code can't know the patient's language, so we
@@ -115,34 +121,6 @@ _SMALLTALK_OR_UNSUPPORTED_MESSAGE = (
 )
 
 
-class TurnInput(BaseModel):
-    message: str
-    # None => the patient has not identified yet (run the Identification step).
-    patient_id: Optional[str] = None
-    # Three SEPARATE histories => Context Isolation.
-    id_history_bytes: bytes = b"[]"
-    triage_history_bytes: bytes = b"[]"
-    specialist_history_bytes: bytes = b"[]"
-    # The Sticky Routing "lock". If set, skip triage and go to the owning specialist.
-    active_intent: Optional[TriageIntent] = None
-    # Demographic snapshot (reported_name/phone/identification_number) captured at
-    # identification; used to file a human escalation deterministically when no
-    # agent is in the loop (tool-less triage / a runtime failure).
-    demographics: Dict[str, str] = Field(default_factory=dict)
-
-
-class TurnOutput(BaseModel):
-    response_text: str
-    patient_id: Optional[str] = None
-    id_history_bytes: bytes = b"[]"
-    triage_history_bytes: bytes = b"[]"
-    specialist_history_bytes: bytes = b"[]"
-    active_intent: Optional[TriageIntent] = None
-    demographics: Dict[str, str] = Field(default_factory=dict)
-    # Terminal structured outcomes for the caller to act on out-of-band.
-    events: List[BaseModel] = []
-
-
 class OrchestrationState(BaseModel):
     """Mutable per-conversation state the caller (UI) persists between turns.
 
@@ -158,6 +136,50 @@ class OrchestrationState(BaseModel):
     demographics: Dict[str, str] = Field(default_factory=dict)
 
 
+class TurnInput(BaseModel):
+    message: str
+    # None => the patient has not identified yet (run the Identification step).
+    patient_id: Optional[str] = None
+    # Three SEPARATE histories => Context Isolation.
+    id_history_bytes: bytes = b"[]"
+    triage_history_bytes: bytes = b"[]"
+    specialist_history_bytes: bytes = b"[]"
+    # The Sticky Routing "lock". If set, skip triage and go to the owning specialist.
+    active_intent: Optional[TriageIntent] = None
+    # Demographic snapshot (reported_name/phone/identification_number) captured at
+    # identification; used to file a human escalation deterministically when no
+    # agent is in the loop (tool-less triage / a runtime failure).
+    demographics: Dict[str, str] = Field(default_factory=dict)
+
+    @classmethod
+    def from_state(cls, message: str, state: OrchestrationState) -> "TurnInput":
+        """Hydrate a turn request from the persisted conversation state -- the ONE
+        place that maps OrchestrationState -> TurnInput (they share field names)."""
+        return cls(message=message, **state.model_dump())
+
+
+class TurnOutput(BaseModel):
+    response_text: str
+    patient_id: Optional[str] = None
+    id_history_bytes: bytes = b"[]"
+    triage_history_bytes: bytes = b"[]"
+    specialist_history_bytes: bytes = b"[]"
+    active_intent: Optional[TriageIntent] = None
+    demographics: Dict[str, str] = Field(default_factory=dict)
+    # Terminal structured outcomes for the caller to act on out-of-band.
+    events: List[BaseModel] = []
+
+    def apply_to(self, state: OrchestrationState) -> None:
+        """Persist this turn's results into the caller's conversation state -- the
+        ONE place that maps TurnOutput -> OrchestrationState."""
+        state.patient_id = self.patient_id
+        state.active_intent = self.active_intent
+        state.id_history_bytes = self.id_history_bytes
+        state.triage_history_bytes = self.triage_history_bytes
+        state.specialist_history_bytes = self.specialist_history_bytes
+        state.demographics = self.demographics
+
+
 class FlowState(BaseModel):
     """Internal mutable working state for a single turn (hydrated from TurnInput)."""
 
@@ -169,6 +191,37 @@ class FlowState(BaseModel):
     demographics: Dict[str, str] = Field(default_factory=dict)
     events: List[BaseModel] = []
 
+    @classmethod
+    def from_turn_input(cls, dto: TurnInput) -> "FlowState":
+        """Decode the wire-format histories into live message lists for the turn."""
+        return cls(
+            patient_id=dto.patient_id,
+            active_intent=dto.active_intent,
+            id_history=ModelMessagesTypeAdapter.validate_json(dto.id_history_bytes),
+            triage_history=ModelMessagesTypeAdapter.validate_json(
+                dto.triage_history_bytes
+            ),
+            specialist_history=ModelMessagesTypeAdapter.validate_json(
+                dto.specialist_history_bytes
+            ),
+            demographics=dict(dto.demographics),
+        )
+
+    def to_turn_output(self, response_text: str) -> TurnOutput:
+        """Re-encode the (possibly mutated) turn state into the wire format."""
+        return TurnOutput(
+            response_text=response_text,
+            patient_id=self.patient_id,
+            id_history_bytes=ModelMessagesTypeAdapter.dump_json(self.id_history),
+            triage_history_bytes=ModelMessagesTypeAdapter.dump_json(self.triage_history),
+            specialist_history_bytes=ModelMessagesTypeAdapter.dump_json(
+                self.specialist_history
+            ),
+            demographics=self.demographics,
+            active_intent=self.active_intent,
+            events=self.events,
+        )
+
 
 async def run_turn(input_dto: TurnInput, ctx: TurnContext) -> TurnOutput:
     """Main entry point: a serializable unit of work.
@@ -178,20 +231,7 @@ async def run_turn(input_dto: TurnInput, ctx: TurnContext) -> TurnOutput:
        to the locked specialist (Sticky Routing).
     3. Re-serialize the resulting state into a TurnOutput for the caller.
     """
-    id_history = ModelMessagesTypeAdapter.validate_json(input_dto.id_history_bytes)
-    triage_history = ModelMessagesTypeAdapter.validate_json(input_dto.triage_history_bytes)
-    specialist_history = ModelMessagesTypeAdapter.validate_json(
-        input_dto.specialist_history_bytes
-    )
-
-    state = FlowState(
-        patient_id=input_dto.patient_id,
-        active_intent=input_dto.active_intent,
-        id_history=id_history,
-        triage_history=triage_history,
-        specialist_history=specialist_history,
-        demographics=dict(input_dto.demographics),
-    )
+    state = FlowState.from_turn_input(input_dto)
 
     log.info(
         "TURN start | patient_id=%s | active_intent=%s | msg=%r",
@@ -211,7 +251,7 @@ async def run_turn(input_dto: TurnInput, ctx: TurnContext) -> TurnOutput:
         state.active_intent.value if state.active_intent else None,
         response_text[:120],
     )
-    return _build_output(state, response_text)
+    return state.to_turn_output(response_text)
 
 
 async def _drive_turn(state: FlowState, input_dto: TurnInput, ctx: TurnContext) -> str:
@@ -243,109 +283,95 @@ async def _drive_turn(state: FlowState, input_dto: TurnInput, ctx: TurnContext) 
     # Context Assembler: build the trusted patient snapshot fresh each turn,
     # carrying the rolling conversation transcript (memory) for the prompts.
     profile = await build_patient_profile(
-        state.patient_id, ctx.recent_transcript, ctx.current_datetime
+        state.patient_id, ctx.recent_transcript, ctx.current_datetime, ctx.current_date
     )
 
     if state.active_intent is None:
-        # ---- No lock: route to Triage (or billing fast-path) ----
-        if looks_like_billing_question(input_dto.message):
-            log.info("STAGE=billing-fast-path (cost/coverage keywords)")
-            state.active_intent = TriageIntent.BILLING_QUESTION
-            await ctx.emit(
-                Handoff(
-                    source="orchestrator",
-                    target=TriageIntent.BILLING_QUESTION.value,
-                    intent=TriageIntent.BILLING_QUESTION.value,
-                    mode="classified",
-                    context=input_dto.message,
-                    patient_id=state.patient_id,
-                )
-            )
-            response_text = await _route_to_specialist(
-                state, profile, input_dto.message, ctx
-            )
-        else:
-            log.info("STAGE=triage (no active lock)")
-            result, new_history = await process_triage_message(
-                patient_id=state.patient_id,
-                message=input_dto.message,
-                message_history=state.triage_history,
-                ctx=ctx,
-                profile=profile,
-            )
-            state.triage_history = new_history
-            log.info("triage -> %s", type(result).__name__)
+        # ---- No lock: classify (billing fast-path or triage) and dispatch ----
+        return await _classify_and_dispatch(state, input_dto.message, profile, ctx)
 
-            if isinstance(result, NeedMoreInfo):
-                response_text = result.clarification_question
-            elif isinstance(result, NeedsHumanEscalation):
-                response_text = await _handle_escalation(
-                    state, ctx, result, source="triage"
-                )
-            elif isinstance(result, TriageResult):
-                log.info(
-                    "triage classified intent=%s urgency=%s",
-                    result.intent.value,
-                    result.urgency_level,
-                )
-                state.active_intent = result.intent
-                # Programmatic hand-off (Context Seeding): distilled routing context,
-                # NOT the triage transcript.
-                transition_message = (
-                    f"System: Patient's intent classified as {result.intent.value}. "
-                    f"Context: symptoms={result.extracted_symptoms}, "
-                    f"urgency={result.urgency_level}, "
-                    f"specialty={result.provider_specialty_needed}. "
-                    f"Patient's original message: '{input_dto.message}'"
-                )
-                await ctx.emit(
-                    Handoff(
-                        source="triage",
-                        target=result.intent.value,
-                        intent=result.intent.value,
-                        mode="classified",
-                        context=transition_message,
-                        patient_id=state.patient_id,
-                    )
-                )
-                response_text = await _route_to_specialist(
-                    state, profile, transition_message, ctx
-                )
-            else:
-                response_text = "..."
-    else:
-        # ---- Sticky Routing: a specialist already owns this session ----
-        log.info("STAGE=sticky-routing | locked_intent=%s", state.active_intent.value)
+    # ---- Sticky Routing: a specialist already owns this session ----
+    log.info("STAGE=sticky-routing | locked_intent=%s", state.active_intent.value)
+    await ctx.emit(
+        Handoff(
+            source="patient",
+            target=state.active_intent.value,
+            intent=state.active_intent.value,
+            mode="sticky",
+            context=input_dto.message,
+            patient_id=state.patient_id,
+        )
+    )
+    # allow_redirect: only a lock inherited from a PREVIOUS turn can be stale, so
+    # only sticky turns may bounce an OutOfScope message back for re-triage.
+    return await _route_to_specialist(
+        state, profile, input_dto.message, ctx, allow_redirect=True
+    )
+
+
+async def _classify_and_dispatch(
+    state: FlowState, message: str, profile: Any, ctx: TurnContext
+) -> str:
+    """Route an un-locked patient message: billing fast-path or the Triage agent,
+    then hand off to the classified specialist. Returns the patient-facing reply."""
+    if looks_like_billing_question(message):
+        log.info("STAGE=billing-fast-path (cost/coverage keywords)")
+        state.active_intent = TriageIntent.BILLING_QUESTION
         await ctx.emit(
             Handoff(
-                source="patient",
-                target=state.active_intent.value,
-                intent=state.active_intent.value,
-                mode="sticky",
-                context=input_dto.message,
+                source="orchestrator",
+                target=TriageIntent.BILLING_QUESTION.value,
+                intent=TriageIntent.BILLING_QUESTION.value,
+                mode="classified",
+                context=message,
                 patient_id=state.patient_id,
             )
         )
-        response_text = await _route_to_specialist(
-            state, profile, input_dto.message, ctx
-        )
+        return await _route_to_specialist(state, profile, message, ctx)
 
-    return response_text
-
-
-def _build_output(state: FlowState, response_text: str) -> TurnOutput:
-    return TurnOutput(
-        response_text=response_text,
+    log.info("STAGE=triage (no active lock)")
+    result, new_history = await process_triage_message(
         patient_id=state.patient_id,
-        id_history_bytes=ModelMessagesTypeAdapter.dump_json(state.id_history),
-        triage_history_bytes=ModelMessagesTypeAdapter.dump_json(state.triage_history),
-        specialist_history_bytes=ModelMessagesTypeAdapter.dump_json(
-            state.specialist_history
-        ),
-        demographics=state.demographics,
-        active_intent=state.active_intent,
-        events=state.events,
+        message=message,
+        message_history=state.triage_history,
+        ctx=ctx,
+        profile=profile,
     )
+    state.triage_history = new_history
+    log.info("triage -> %s", type(result).__name__)
+
+    if isinstance(result, NeedMoreInfo):
+        return result.clarification_question
+    if isinstance(result, NeedsHumanEscalation):
+        return await _handle_escalation(state, ctx, result, source="triage")
+    if isinstance(result, TriageResult):
+        log.info(
+            "triage classified intent=%s urgency=%s",
+            result.intent.value,
+            result.urgency_level,
+        )
+        state.active_intent = result.intent
+        # Programmatic hand-off (Context Seeding): distilled routing context,
+        # NOT the triage transcript.
+        transition_message = (
+            f"System: Patient's intent classified as {result.intent.value}. "
+            f"Context: symptoms={result.extracted_symptoms}, "
+            f"urgency={result.urgency_level}, "
+            f"specialty={result.provider_specialty_needed}. "
+            f"Patient's original message: '{message}'"
+        )
+        await ctx.emit(
+            Handoff(
+                source="triage",
+                target=result.intent.value,
+                intent=result.intent.value,
+                mode="classified",
+                context=transition_message,
+                patient_id=state.patient_id,
+            )
+        )
+        return await _route_to_specialist(state, profile, transition_message, ctx)
+    return "..."
 
 
 async def _identify(state: FlowState, message: str, ctx: TurnContext) -> str:
@@ -384,37 +410,42 @@ async def _identify(state: FlowState, message: str, ctx: TurnContext) -> str:
     return "..."
 
 
+# A specialist handler: (patient_id, message, history, ctx, profile) -> (DTO, history).
+SpecialistHandler = Callable[..., Awaitable[Tuple[Any, List[Any]]]]
+
+
+def _specialist_handlers() -> Dict[TriageIntent, SpecialistHandler]:
+    """intent -> ``process_*`` handler, the dispatch side of CONTRACT_REGISTRY.
+
+    Built at CALL time (not import time) so the handler names resolve against the
+    module globals — tests monkeypatch ``orch.process_*`` and must keep working.
+    A contract test asserts this map covers every intent the registry wires.
+    """
+    return {
+        TriageIntent.SCHEDULING: process_scheduling_message,
+        TriageIntent.REFILL: process_refill_message,
+        TriageIntent.BILLING_QUESTION: process_billing_message,
+        TriageIntent.SAME_DAY_SICK: process_clinical_triage_message,
+    }
+
+
 async def _route_to_specialist(
-    state: FlowState, profile: Any, message: str, ctx: TurnContext
+    state: FlowState,
+    profile: Any,
+    message: str,
+    ctx: TurnContext,
+    allow_redirect: bool = False,
 ) -> str:
     """Dispatch to the specialist that owns active_intent, then interpret its
     typed result (A2A Universal Handler): non-terminal keeps the lock; terminal
-    releases it and records the event. Returns the agent's patient-facing reply."""
+    releases it and records the event; OutOfScope releases it and — on sticky
+    turns — re-triages the message. Returns the agent's patient-facing reply."""
     intent = state.active_intent
     log.info("dispatch -> specialist for intent=%s", intent.value if intent else None)
 
-    # ----- (A) Dispatch: intent -> specialist -----
-    if intent == TriageIntent.SCHEDULING:
-        result, new_history = await process_scheduling_message(
-            state.patient_id, message, state.specialist_history, ctx, profile
-        )
-        state.specialist_history = new_history
-    elif intent == TriageIntent.REFILL:
-        result, new_history = await process_refill_message(
-            state.patient_id, message, state.specialist_history, ctx, profile
-        )
-        state.specialist_history = new_history
-    elif intent == TriageIntent.BILLING_QUESTION:
-        result, new_history = await process_billing_message(
-            state.patient_id, message, state.specialist_history, ctx, profile
-        )
-        state.specialist_history = new_history
-    elif intent == TriageIntent.SAME_DAY_SICK:
-        result, new_history = await process_clinical_triage_message(
-            state.patient_id, message, state.specialist_history, ctx, profile
-        )
-        state.specialist_history = new_history
-    else:
+    # ----- (A) Dispatch: intent -> specialist (registry-backed map) -----
+    handler = _specialist_handlers().get(intent) if intent is not None else None
+    if handler is None:
         # Intent has a contract but no wired specialist (e.g. OTHER: small talk,
         # acknowledgements like "gracias", or an unsupported request). Release the
         # lock so the patient isn't trapped in a dead flow, and reply warmly without
@@ -423,9 +454,26 @@ async def _route_to_specialist(
         state.specialist_history = []
         return _SMALLTALK_OR_UNSUPPORTED_MESSAGE
 
+    result, new_history = await handler(
+        state.patient_id, message, state.specialist_history, ctx, profile
+    )
+    state.specialist_history = new_history
+
     log.info("specialist[%s] -> %s", intent.value, type(result).__name__)
 
     # ----- (B) A2A Universal Handler -----
+    # Topic change: the message belongs to a different flow. Release the lock and
+    # re-triage the SAME message so the patient lands with the right specialist
+    # this very turn. Only sticky turns may redirect (a freshly classified intent
+    # bouncing straight back would loop), and only once per turn.
+    if isinstance(result, OutOfScope):
+        log.info("specialist[%s] OUT OF SCOPE: %s", intent.value, result.reason)
+        state.active_intent = None
+        state.specialist_history = []
+        if not allow_redirect:
+            return _SMALLTALK_OR_UNSUPPORTED_MESSAGE
+        return await _classify_and_dispatch(state, message, profile, ctx)
+
     # Non-terminal: hand the reply back, KEEP the lock (and the specialist's
     # history) so the multi-turn flow continues in the same agent.
     if isinstance(result, NeedMoreInfo):
@@ -536,22 +584,6 @@ _IDENTIFY_ARG_MAP = {
 }
 
 
-def _coerce_dict(content: Any) -> Optional[Dict[str, Any]]:
-    """Best-effort coerce a tool-return payload into a dict. MCP results arrive as
-    a dict, a JSON string, or a Python-repr string depending on the transport."""
-    if isinstance(content, dict):
-        return content
-    if isinstance(content, str):
-        for parser in (json.loads, ast.literal_eval):
-            try:
-                value = parser(content)
-            except (ValueError, SyntaxError, TypeError):
-                continue
-            if isinstance(value, dict):
-                return value
-    return None
-
-
 def _extract_identify_result(messages: List[Any]) -> Dict[str, Any]:
     """Pull the latest successful identify_patient tool result from a history, so
     the orchestrator can surface the patient's pending items in the card."""
@@ -562,7 +594,7 @@ def _extract_identify_result(messages: List[Any]) -> Dict[str, Any]:
                 isinstance(part, ToolReturnPart)
                 and part.tool_name == "identify_patient"
             ):
-                data = _coerce_dict(getattr(part, "content", None))
+                data = coerce_dict(getattr(part, "content", None))
                 if isinstance(data, dict) and data.get("success"):
                     found = data  # keep the latest successful lookup
     return found

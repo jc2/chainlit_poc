@@ -21,23 +21,15 @@ load_dotenv(override=False)
 
 DEFAULT_MODEL = os.getenv("LLM_MODEL", "anthropic/haiku-4.5")
 
+# The POC runs ONE fixed model (LLM_MODEL in .env) — there is no model picker.
+# The list keeps the AgentRunner `models` contract meaningful; deriving it from
+# LLM_MODEL means the runner (and the integration tests that take models[0])
+# always use the model the proxy key actually accepts.
 AVAILABLE_MODELS = [
     {
-        "name": "anthropic/haiku-4.5",
-        "label": "Claude Haiku 4.5",
-        "description": "Fast and cheap, with extended thinking. (default)",
-        "reasoning": True,
-    },
-    {
-        "name": "anthropic/sonnet-4.5",
-        "label": "Claude Sonnet 4.5",
-        "description": "Balanced flagship model with strong reasoning.",
-        "reasoning": True,
-    },
-    {
-        "name": "anthropic/opus-4.1",
-        "label": "Claude Opus 4.1",
-        "description": "Most capable (and most expensive) model.",
+        "name": DEFAULT_MODEL,
+        "label": DEFAULT_MODEL.rsplit("/", 1)[-1],
+        "description": "Fixed via LLM_MODEL in .env.",
         "reasoning": True,
     },
 ]

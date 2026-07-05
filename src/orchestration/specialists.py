@@ -21,15 +21,18 @@ from typing import Any, List
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ToolReturnPart
 
+from src.orchestration.agent_common import (
+    ESCALATION_INSTRUCTION,
+    TOPIC_CHANGE_INSTRUCTION,
+    require_real_escalation,
+)
 from src.orchestration.contracts import (
     CONTRACT_REGISTRY,
     AppointmentBooked,
     BillingInfo,
     BillingOutput,
     ClinicalTriageOutput,
-    NeedsHumanEscalation,
     RefillOutput,
     SchedulingOutput,
     TriageIntent,
@@ -44,8 +47,16 @@ from src.orchestration.streaming import (
     build_transcript_block,
     run_agent_streaming,
 )
+from src.orchestration.tool_results import tool_returned_success, tool_was_called
 
 log = get_logger(__name__)
+
+
+def _today_iso(profile: PatientProfile) -> str:
+    """The turn's ISO date from the shared clock the runner injected, so prompts
+    never mix the server's date.today() with the patient-local current_datetime.
+    Falls back to the server date when no clock was provided (unit tests)."""
+    return profile.current_date or date.today().isoformat()
 
 
 def _tools_line(intent: TriageIntent) -> str:
@@ -69,95 +80,11 @@ def _with_transcript(prompt: str, profile: PatientProfile) -> str:
     )
 
 
-# Shared escalation policy injected into every specialist. Escalation is a LAST
-# RESORT: agents must first try to resolve obstacles WITH the patient instead of
-# handing off to a human at the first hurdle. When escalation IS warranted, the
-# case must be filed through the EHR (report_human_escalation) so a human gets a
-# real, trackable case + link.
-_ESCALATION_INSTRUCTION = (
-    "ESCALATION POLICY (LAST RESORT -- do NOT escalate eagerly):\n"
-    "Escalating to a human is a LAST RESORT. Do NOT call report_human_escalation "
-    "or return NeedsHumanEscalation just because you hit an obstacle (e.g. "
-    "insurance not active, a missing referral, no matching slot, a policy "
-    "requirement). Instead, STAY in the conversation: briefly explain the "
-    "situation and ask the patient how they'd like to proceed (return "
-    "NeedMoreInfo), offering concrete alternatives whenever possible.\n"
-    "Escalate to a human ONLY when ONE of these is true:\n"
-    "  (a) the patient EXPLICITLY asks to talk to / be contacted by a human or "
-    "staff member; or\n"
-    "  (b) it is a genuine dead-end that persists AFTER you already tried to "
-    "resolve it with the patient (the same step failed repeatedly / redundantly), "
-    "or a real emergency / clinical red flag.\n"
-    "When (and ONLY when) escalation is truly warranted: FIRST call "
-    "report_human_escalation(reported_name, reported_phone, "
-    "reported_identification_number, initial_intent, failure_reason, patient_id, "
-    "agent_notes) using the patient's demographics from the conversation (pass the "
-    "patient_id you are acting for). THEN return NeedsHumanEscalation, filling "
-    "escalation_id and view_url (copy view_url from the result's `detail_page_url`) "
-    "from that tool's result. Never return "
-    "NeedsHumanEscalation without calling report_human_escalation first."
-)
-
-
-def _report_human_escalation_succeeded(messages: list) -> bool:
-    """True iff report_human_escalation returned success in this run. Guards
-    against returning NeedsHumanEscalation with a fabricated/empty case link."""
-    for m in messages:
-        for part in getattr(m, "parts", []):
-            if (
-                isinstance(part, ToolReturnPart)
-                and part.tool_name == "report_human_escalation"
-            ):
-                content = part.content
-                text = content if isinstance(content, str) else str(content)
-                if '"success": true' in text.lower() or "'success': true" in text.lower():
-                    return True
-    return False
-
-
-def _require_real_escalation(ctx: RunContext[PatientProfile], output):
-    """Output validator: a NeedsHumanEscalation is only valid after a real
-    report_human_escalation MCP call, so the patient-facing card has a live link."""
-    if isinstance(output, NeedsHumanEscalation) and not _report_human_escalation_succeeded(
-        ctx.messages
-    ):
-        raise ModelRetry(
-            "Do NOT return NeedsHumanEscalation yet: you have not called "
-            "report_human_escalation. Call it ONCE with the patient's demographics "
-            "and patient_id, then return NeedsHumanEscalation with escalation_id and "
-            "view_url filled from the tool result."
-        )
-    return output
-
-
-def _schedule_succeeded(messages: list) -> bool:
-    """True iff a schedule_appointment tool call returned success in this run.
-
-    Prevents the agent from FABRICATING an AppointmentBooked without actually
-    booking through the MCP (a real bug we hit: it claimed a confirmed appointment
-    after only checking availability)."""
-    for m in messages:
-        for part in getattr(m, "parts", []):
-            if isinstance(part, ToolReturnPart) and part.tool_name == "schedule_appointment":
-                content = part.content
-                text = content if isinstance(content, str) else str(content)
-                if '"success": true' in text.lower() or "'success': true" in text.lower():
-                    return True
-    return False
-
-
-def _estimate_visit_cost_succeeded(messages: list) -> bool:
-    """True iff estimate_visit_cost returned a result in this run."""
-    for m in messages:
-        for part in getattr(m, "parts", []):
-            if isinstance(part, ToolReturnPart) and part.tool_name == "estimate_visit_cost":
-                return True
-    return False
-
-
 def _require_real_cost_estimate(ctx: RunContext[PatientProfile], output):
     """BillingInfo is only valid after a real estimate_visit_cost MCP call."""
-    if isinstance(output, BillingInfo) and not _estimate_visit_cost_succeeded(ctx.messages):
+    if isinstance(output, BillingInfo) and not tool_was_called(
+        ctx.messages, "estimate_visit_cost"
+    ):
         raise ModelRetry(
             "Do NOT return BillingInfo yet: you have not called estimate_visit_cost. "
             "Call it ONCE with the medical specialty (from the conversation). "
@@ -169,8 +96,13 @@ def _require_real_cost_estimate(ctx: RunContext[PatientProfile], output):
 
 def _require_real_booking(ctx: RunContext[PatientProfile], output):
     """Output validator: an AppointmentBooked is only valid if schedule_appointment
-    actually ran and succeeded; otherwise force the model to really call it."""
-    if isinstance(output, AppointmentBooked) and not _schedule_succeeded(ctx.messages):
+    actually ran and succeeded; otherwise force the model to really call it.
+    Prevents the agent from FABRICATING an AppointmentBooked without booking
+    through the MCP (a real bug we hit: it claimed a confirmed appointment after
+    only checking availability)."""
+    if isinstance(output, AppointmentBooked) and not tool_returned_success(
+        ctx.messages, "schedule_appointment"
+    ):
         raise ModelRetry(
             "Do NOT return AppointmentBooked yet: you have not successfully called "
             "the schedule_appointment tool. First confirm the requested doctor + "
@@ -196,7 +128,7 @@ def create_scheduling_agent(model: Any, server: MCPToolset) -> Agent[PatientProf
     @agent.system_prompt
     def build_scheduling_prompt(ctx) -> str:
         pid = ctx.deps.patient_identifier
-        today = date.today().isoformat()
+        today = _today_iso(ctx.deps)
         return _with_transcript(
             f"{output_kind_hint(SchedulingOutput)}\n"
             "You are a Scheduling Specialist for a healthcare clinic. "
@@ -255,12 +187,13 @@ def create_scheduling_agent(model: Any, server: MCPToolset) -> Agent[PatientProf
             "return SlotsOffered; if "
             "you need info, NeedMoreInfo; if booking failed, SchedulingFailed. Only use "
             "scheduling/insurance tools; never call refill tools.\n"
-            f"{_ESCALATION_INSTRUCTION}",
+            f"{TOPIC_CHANGE_INSTRUCTION}\n"
+            f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
     agent.output_validator(_require_real_booking)
-    agent.output_validator(_require_real_escalation)
+    agent.output_validator(require_real_escalation)
     return agent
 
 
@@ -339,11 +272,12 @@ def create_refill_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile,
             "suggest human escalation as an option (do not auto-escalate).\n"
             "   - status=DENIED -> RefillDenied.\n"
             "Only use refill tools; never invent refill data.\n"
-            f"{_ESCALATION_INSTRUCTION}",
+            f"{TOPIC_CHANGE_INSTRUCTION}\n"
+            f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
-    agent.output_validator(_require_real_escalation)
+    agent.output_validator(require_real_escalation)
     return agent
 
 
@@ -404,12 +338,13 @@ def create_billing_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile
             "NeedMoreInfo. If the patient needs something beyond a fixed-cost estimate "
             "(claims, disputes, payment plans), return NeedsHumanEscalation. Only use "
             "insurance/billing tools.\n"
-            f"{_ESCALATION_INSTRUCTION}",
+            f"{TOPIC_CHANGE_INSTRUCTION}\n"
+            f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
     agent.output_validator(_require_real_cost_estimate)
-    agent.output_validator(_require_real_escalation)
+    agent.output_validator(require_real_escalation)
     return agent
 
 
@@ -453,7 +388,7 @@ def create_clinical_triage_agent(model: Any, server: MCPToolset) -> Agent[Patien
     @agent.system_prompt
     def build_clinical_triage_prompt(ctx) -> str:
         pid = ctx.deps.patient_identifier
-        today = date.today().isoformat()
+        today = _today_iso(ctx.deps)
         return _with_transcript(
             f"{output_kind_hint(ClinicalTriageOutput)}\n"
             "You are a SAME-DAY-SICK clinical TRIAGE agent. You are NOT a diagnosis or "
@@ -493,12 +428,13 @@ def create_clinical_triage_agent(model: Any, server: MCPToolset) -> Agent[Patien
             f"{_tools_line(TriageIntent.SAME_DAY_SICK)}\n"
             "If you lack clinical info to choose STEP 1 vs STEP 2, return NeedMoreInfo "
             "with a specific question.\n"
-            f"{_ESCALATION_INSTRUCTION}",
+            f"{TOPIC_CHANGE_INSTRUCTION}\n"
+            f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
     agent.output_validator(_require_real_booking)
-    agent.output_validator(_require_real_escalation)
+    agent.output_validator(require_real_escalation)
     return agent
 
 

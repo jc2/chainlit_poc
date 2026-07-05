@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import src.orchestration.orchestrator as orch
-from src.orchestration.contracts import BillingInfo, TriageIntent
+from src.orchestration.contracts import BillingInfo
 from src.orchestration.orchestrator import TurnInput, run_turn
 from src.orchestration.streaming import TurnContext
 from src.orchestration.triage_agent import looks_like_billing_question
@@ -24,11 +24,19 @@ def test_looks_like_billing_question_spanish():
     assert looks_like_billing_question("si, que tan costoso seria esta cita?")
     assert looks_like_billing_question("cuanto cuesta una visita de neurologo")
     assert looks_like_billing_question("what is my copay for cardiology")
+    # Common LatAm phrasings for cost questions.
+    assert looks_like_billing_question("cuanto vale la consulta?")
+    assert looks_like_billing_question("cuanto me sale una cita con dermatologia")
+    assert looks_like_billing_question("cuanto tengo que pagar por la visita?")
 
 
 def test_looks_like_billing_question_negative():
     assert not looks_like_billing_question("quiero ver a un neurologo")
     assert not looks_like_billing_question("el 1 de julio")
+    # 'pagar'/'pay' alone is NOT a billing question: this is a cancellation and
+    # must go through the triage LLM, not lock the billing specialist.
+    assert not looks_like_billing_question("ya no quiero pagar la cita, cancelala")
+    assert not looks_like_billing_question("I don't want to pay for that visit, cancel it")
 
 
 async def test_billing_fast_path_skips_triage(monkeypatch):

@@ -11,18 +11,18 @@ from typing import Any, List
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ToolReturnPart
 
 from src.logging_setup import get_logger
+from src.orchestration.agent_common import ESCALATION_INSTRUCTION, require_real_escalation
 from src.orchestration.contracts import IdentificationOutput, PatientIdentified, output_kind_hint
 from src.orchestration.mcp import build_ehr_toolset
-from src.orchestration.specialists import _ESCALATION_INSTRUCTION, _require_real_escalation
 from src.orchestration.streaming import (
     TurnContext,
     build_datetime_block,
     build_transcript_block,
     run_agent_streaming,
 )
+from src.orchestration.tool_results import tool_returned_success
 
 log = get_logger(__name__)
 
@@ -54,28 +54,17 @@ _SYSTEM_PROMPT = (
     "breathing, severe bleeding, stroke signs, suicidal ideation, etc.), do NOT ask "
     "for identity: return NeedsHumanEscalation with a calm patient_reply telling them "
     "you are connecting them to a human/emergency line.\n"
-    f"{_ESCALATION_INSTRUCTION}\n"
+    f"{ESCALATION_INSTRUCTION}\n"
     "Never invent a patient code."
 )
-
-
-def _identify_succeeded(messages: list) -> bool:
-    """True iff identify_patient actually returned success in this run. Guards
-    against accepting an identity that was never verified against the EHR."""
-    for m in messages:
-        for part in getattr(m, "parts", []):
-            if isinstance(part, ToolReturnPart) and part.tool_name == "identify_patient":
-                content = part.content
-                text = content if isinstance(content, str) else str(content)
-                if '"success": true' in text.lower() or "'success': true" in text.lower():
-                    return True
-    return False
 
 
 def _require_verified_identity(ctx: RunContext[None], output):
     """Output validator: a PatientIdentified is only valid if identify_patient was
     actually called and succeeded -- never on the patient's word alone."""
-    if isinstance(output, PatientIdentified) and not _identify_succeeded(ctx.messages):
+    if isinstance(output, PatientIdentified) and not tool_returned_success(
+        ctx.messages, "identify_patient"
+    ):
         raise ModelRetry(
             "Do NOT return PatientIdentified: you have not verified this patient via "
             "the identify_patient tool. Collect full name, phone number and "
@@ -101,7 +90,7 @@ def create_identification_agent(
         toolsets=[server],
     )
     agent.output_validator(_require_verified_identity)
-    agent.output_validator(_require_real_escalation)
+    agent.output_validator(require_real_escalation)
     return agent
 
 

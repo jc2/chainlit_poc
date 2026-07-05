@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import src.orchestration.orchestrator as orch
 from src.orchestration.contracts import (
+    CONTRACT_REGISTRY,
     AppointmentBooked,
     NeedMoreInfo,
     NeedsHumanEscalation,
+    OutOfScope,
     PatientIdentified,
     RefillApproved,
     RefillPendingReview,
@@ -218,12 +220,91 @@ async def test_refill_pending_review_terminal_releases_lock(monkeypatch):
     assert out.events == [pending]
 
 
-def test_coerce_dict_handles_dict_json_and_python_repr():
-    assert orch._coerce_dict({"success": True}) == {"success": True}
-    assert orch._coerce_dict('{"success": true}') == {"success": True}
-    # MCP transports sometimes hand back a Python-repr string, not JSON.
-    assert orch._coerce_dict("{'success': True}") == {"success": True}
-    assert orch._coerce_dict("not a dict") is None
+# ---------------------------------------------------------------------------
+# Registry-backed dispatch (contract <-> handler drift guard)
+# ---------------------------------------------------------------------------
+def test_every_wired_intent_has_a_specialist_handler():
+    handlers = orch._specialist_handlers()
+    wired = {i for i, c in CONTRACT_REGISTRY.items() if c.output_type is not None}
+    # OTHER (output_type=None) intentionally stays unwired -> small-talk fallback.
+    assert set(handlers) == wired
+
+
+# ---------------------------------------------------------------------------
+# OutOfScope: a topic change releases the sticky lock and re-triages
+# ---------------------------------------------------------------------------
+async def test_out_of_scope_on_sticky_lock_retriages_same_message(monkeypatch):
+    # Locked on REFILL, but the patient now asks for an appointment: the refill
+    # agent signals OutOfScope -> lock released -> re-triage -> scheduling
+    # specialist answers within the SAME turn.
+    triage = TriageResult(
+        intent=TriageIntent.SCHEDULING,
+        urgency_level=2,
+        extracted_symptoms=[],
+        provider_specialty_needed="Cardiology",
+    )
+    slots = SlotsOffered(
+        available_slots=["09:00"], provider_id="7", patient_reply="Tengo 09:00 disponible."
+    )
+    monkeypatch.setattr(
+        orch, "process_refill_message", _fake(OutOfScope(reason="asked for an appointment"))
+    )
+    monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
+    monkeypatch.setattr(orch, "process_scheduling_message", _fake(slots))
+
+    out = await run_turn(
+        TurnInput(
+            message="mejor quiero una cita con cardiologia",
+            patient_id="PAT-001",
+            active_intent=TriageIntent.REFILL,
+        ),
+        _ctx(),
+    )
+
+    assert out.response_text == "Tengo 09:00 disponible."
+    assert out.active_intent == TriageIntent.SCHEDULING  # old lock released, new one on
+
+
+async def test_out_of_scope_after_fresh_classification_falls_back(monkeypatch):
+    # A freshly classified specialist answering OutOfScope must NOT bounce back to
+    # triage (it would loop): warm fallback reply, lock released.
+    triage = TriageResult(
+        intent=TriageIntent.REFILL,
+        urgency_level=1,
+        extracted_symptoms=[],
+        provider_specialty_needed="None",
+    )
+    monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
+    monkeypatch.setattr(orch, "process_refill_message", _fake(OutOfScope(reason="not a refill")))
+
+    out = await run_turn(TurnInput(message="algo raro", patient_id="PAT-001"), _ctx())
+
+    assert out.response_text == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
+    assert out.active_intent is None
+
+
+async def test_out_of_scope_redirect_is_single_shot(monkeypatch):
+    # sticky REFILL -> OutOfScope -> re-triage -> SCHEDULING also answers
+    # OutOfScope: the second bounce is suppressed (no infinite loop).
+    triage = TriageResult(
+        intent=TriageIntent.SCHEDULING,
+        urgency_level=1,
+        extracted_symptoms=[],
+        provider_specialty_needed="None",
+    )
+    monkeypatch.setattr(orch, "process_refill_message", _fake(OutOfScope(reason="topic change")))
+    monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
+    monkeypatch.setattr(
+        orch, "process_scheduling_message", _fake(OutOfScope(reason="still not mine"))
+    )
+
+    out = await run_turn(
+        TurnInput(message="hmm", patient_id="PAT-001", active_intent=TriageIntent.REFILL),
+        _ctx(),
+    )
+
+    assert out.response_text == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
+    assert out.active_intent is None
 
 
 def test_identification_summary_condenses_pending_items():

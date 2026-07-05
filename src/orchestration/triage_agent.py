@@ -46,12 +46,21 @@ TriageOutput = Union[TriageResult, NeedMoreInfo, NeedsHumanEscalation]
 
 # Cost/coverage questions must route to the billing specialist (MCP tools), never
 # be answered here — triage has no EHR access.
+#
+# High-PRECISION fast-path only: unambiguous cost/coverage nouns or explicit
+# "how much..." question shapes. Weak standalone markers (pagar/pay/caro/barato/
+# expensive) are deliberately NOT matched — "ya no quiero pagar la cita" is a
+# cancellation, not a billing question. Borderline phrasings fall through to the
+# triage LLM, whose prompt + output validator still route them to BILLING_QUESTION.
 _BILLING_QUESTION_RE = re.compile(
     r"(?:"
-    r"\b(?:costo?s?|costos[oa]?|precio|copago|copay|cobertura|coverage|"
-    r"out[- ]of[- ]pocket|pagar|pay|expensive|barato|caro)\b"
-    r"|(?:cu[aá]nto|que\s+tan)\s+(?:cuesta|cuestan|costar[ií]a|costoso)"
-    r"|\bhow\s+much\b.*\b(?:cost|pay)\b"
+    r"\b(?:costo?s?|precio|copago|copay|cobertura|coverage|deducible|deductible|"
+    r"out[- ]of[- ]pocket)\b"
+    r"|(?:cu[aá]nt[oa]s?|qu[eé]\s+tan)\s+(?:me\s+|te\s+|le\s+|nos\s+)?"
+    r"(?:cuesta|cuestan|costar[ií]a|costoso|vale|valen|valdr[ií]a|sale|saldr[ií]a|"
+    r"cobra|cobran|cobrar[ií]an)"
+    r"|\bhow\s+much\b.*\b(?:cost|pay|charge)\b"
+    r"|\bcu[aá]nto\s+(?:tengo|tendr[ií]a|habr[ií]a)\s+que\s+pagar\b"
     r")",
     re.IGNORECASE,
 )

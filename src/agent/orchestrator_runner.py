@@ -49,10 +49,9 @@ def _format_transcript(history: list[ConversationTurn]) -> str:
     return "\n".join(f"{t.role}: {t.content}" for t in recent)
 
 
-def _format_now() -> str:
+def _format_now(now: datetime) -> str:
     """Human-readable local 'now' (weekday, date, time + tz) injected into every
     agent's prompt this turn so they share one clock for relative-date math."""
-    now = datetime.now().astimezone()
     tz = now.strftime("%Z") or now.strftime("%z")
     stamp = now.strftime("%A, %Y-%m-%d %H:%M")
     return f"{stamp} ({tz})" if tz else stamp
@@ -116,6 +115,10 @@ class OrchestratorRunner(AgentRunner):
         async def sink(event: AgentEvent) -> None:
             await queue.put(event)
 
+        # One instant for the whole turn: every agent prompt derives both the
+        # human-readable 'now' and the ISO date from it (single shared clock).
+        now = datetime.now().astimezone()
+
         ctx = TurnContext(
             model=get_model(options.model),
             # Specialists use MCP tools; Anthropic forbids extended thinking with
@@ -130,18 +133,11 @@ class OrchestratorRunner(AgentRunner):
             event_sink=sink,
             usage=UsageAcc(),
             recent_transcript=_format_transcript(history),
-            current_datetime=_format_now(),
+            current_datetime=_format_now(now),
+            current_date=now.date().isoformat(),
         )
 
-        turn_input = TurnInput(
-            message=user_message,
-            patient_id=st.patient_id,
-            id_history_bytes=st.id_history_bytes,
-            triage_history_bytes=st.triage_history_bytes,
-            specialist_history_bytes=st.specialist_history_bytes,
-            active_intent=st.active_intent,
-            demographics=st.demographics,
-        )
+        turn_input = TurnInput.from_state(user_message, st)
 
         result: dict[str, Any] = {}
 
@@ -173,12 +169,7 @@ class OrchestratorRunner(AgentRunner):
         out = result["out"]
         # Persist the new orchestration state back into the caller's object so the
         # next turn resumes the identity, Sticky-Routing lock and isolated histories.
-        st.patient_id = out.patient_id
-        st.active_intent = out.active_intent
-        st.id_history_bytes = out.id_history_bytes
-        st.triage_history_bytes = out.triage_history_bytes
-        st.specialist_history_bytes = out.specialist_history_bytes
-        st.demographics = out.demographics
+        out.apply_to(st)
 
         elapsed = time.time() - start
         log.info(

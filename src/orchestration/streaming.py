@@ -157,6 +157,9 @@ class TurnContext:
     # The turn's "now" (human-readable), computed once and injected into every
     # agent's prompt so they share a single clock for relative-date resolution.
     current_datetime: str = ""
+    # The same instant as an ISO date (YYYY-MM-DD), for prompts/tools that need a
+    # bare date. Always derived from the same clock as current_datetime.
+    current_date: str = ""
 
     async def emit(self, event: AgentEvent) -> None:
         if self.event_sink is not None:

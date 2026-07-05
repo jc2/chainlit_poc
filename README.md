@@ -45,6 +45,8 @@ src/
 │   ├── identification_agent.py
 │   ├── triage_agent.py
 │   ├── specialists.py
+│   ├── agent_common.py     #   prompt policies + validators shared by all agents
+│   ├── tool_results.py     #   typed parsing of MCP tool-result payloads
 │   ├── streaming.py        #   Pydantic AI graph → AgentEvent
 │   ├── contracts.py        #   structured output DTOs (A2A pattern)
 │   ├── mcp.py              #   EHREngine MCPToolset + X-Patient-Id header
@@ -90,8 +92,10 @@ flowchart TB
    and branches on typed DTOs (`isinstance`), not parsed text.
 2. **Structured outputs** — every agent returns a Pydantic model; the
    `patient_reply` field carries the user-facing text in their language.
-3. **Sticky routing** — once a specialist owns the session, triage is skipped until
-   the flow completes or escalates.
+3. **Sticky routing with a topic-change exit** — once a specialist owns the
+   session, triage is skipped until the flow completes or escalates; if the
+   patient changes topic mid-flow the specialist returns `OutOfScope`, and the
+   orchestrator releases the lock and re-triages the same message.
 4. **Context isolation** — identification, triage and specialist each keep a
    separate Pydantic AI message history; a plain-text `transcript` provides
    cheap cross-agent memory.

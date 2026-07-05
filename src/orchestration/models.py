@@ -79,3 +79,7 @@ class PatientProfile(BaseModel):
     # The turn's "now" (human-readable), injected into the agents' prompts so they
     # resolve relative dates against a single shared clock. Not LLM-visible schema.
     current_datetime: str = Field(default="", exclude=True)
+    # The same clock as an ISO date (YYYY-MM-DD), for prompts that need a bare
+    # date for tool arguments. Derived from the SAME instant as current_datetime
+    # so the two can never disagree (e.g. across midnight in another timezone).
+    current_date: str = Field(default="", exclude=True)

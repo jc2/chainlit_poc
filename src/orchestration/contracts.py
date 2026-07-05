@@ -64,6 +64,21 @@ class NeedMoreInfo(BaseModel):
     )
 
 
+class OutOfScope(BaseModel):
+    """Non-terminal control signal: the patient's message is clearly a DIFFERENT
+    request outside this specialist's scope (a topic change). The orchestrator
+    releases the Sticky-Routing lock and re-triages the same message, so the
+    patient is never trapped in a stale flow. Carries no patient_reply: the
+    reply comes from wherever the message is re-routed."""
+
+    model_config = ConfigDict(title="OutOfScope")
+
+    reason: str = Field(
+        description="Short note on why the message is out of scope (for logs), "
+        "e.g. 'patient asked about a refill during a scheduling flow'."
+    )
+
+
 class NeedsHumanEscalation(BaseModel):
     """Unified warm-handoff signal. Any agent can raise it; the orchestrator
     handles every escalation identically, regardless of origin."""
@@ -152,7 +167,12 @@ class SchedulingFailed(BaseModel):
 
 
 SchedulingOutput = Union[
-    AppointmentBooked, SlotsOffered, NeedMoreInfo, SchedulingFailed, NeedsHumanEscalation
+    AppointmentBooked,
+    SlotsOffered,
+    NeedMoreInfo,
+    SchedulingFailed,
+    OutOfScope,
+    NeedsHumanEscalation,
 ]
 
 # -------------------------------------------------------------------------
@@ -215,6 +235,7 @@ RefillOutput = Union[
     RefillPendingReview,
     RefillDenied,
     NeedMoreInfo,
+    OutOfScope,
     NeedsHumanEscalation,
 ]
 
@@ -236,7 +257,7 @@ class BillingInfo(BaseModel):
     )
 
 
-BillingOutput = Union[BillingInfo, NeedMoreInfo, NeedsHumanEscalation]
+BillingOutput = Union[BillingInfo, NeedMoreInfo, OutOfScope, NeedsHumanEscalation]
 
 # -------------------------------------------------------------------------
 # Clinical Triage Flow Models (SAME_DAY_SICK)
@@ -246,7 +267,7 @@ BillingOutput = Union[BillingInfo, NeedMoreInfo, NeedsHumanEscalation]
 # Universal Handler covers every branch WITHOUT new wiring.
 # -------------------------------------------------------------------------
 ClinicalTriageOutput = Union[
-    NeedsHumanEscalation, AppointmentBooked, SlotsOffered, NeedMoreInfo
+    NeedsHumanEscalation, AppointmentBooked, SlotsOffered, NeedMoreInfo, OutOfScope
 ]
 
 

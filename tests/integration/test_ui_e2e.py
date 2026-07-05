@@ -127,16 +127,30 @@ def _identify(page: Page, name: str, phone: str, id_number: str) -> None:
     _see(page, "Patient verified")  # the PatientCard title
 
 
+def _run_in_fresh_loop(coro) -> str | None:
+    """Run a coroutine in its own thread + event loop, because pytest-asyncio
+    (auto mode) may already hold a running loop in this thread."""
+    import threading
+
+    box: dict[str, str | None] = {}
+
+    def _worker() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            box["result"] = loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    th = threading.Thread(target=_worker)
+    th.start()
+    th.join()
+    return box.get("result")
+
+
 def _discover_payer(patient_id: str) -> str | None:
     """Find an active payer for a patient via the EHR MCP, so the scheduling test
     is deterministic regardless of the (randomly seeded) insurance. Synthetic
-    seed data only.
-
-    Runs in its own thread + event loop because pytest-asyncio (auto mode) may
-    already hold a running loop in this thread.
-    """
-    import threading
-
+    seed data only."""
     from src.orchestration.mcp import build_ehr_toolset
 
     async def _run() -> str | None:
@@ -152,19 +166,31 @@ def _discover_payer(patient_id: str) -> str | None:
                     return res["payer"]["name"]
         return None
 
-    box: dict[str, str | None] = {}
+    return _run_in_fresh_loop(_run())
 
-    def _worker() -> None:
-        loop = asyncio.new_event_loop()
-        try:
-            box["payer"] = loop.run_until_complete(_run())
-        finally:
-            loop.close()
 
-    th = threading.Thread(target=_worker)
-    th.start()
-    th.join()
-    return box.get("payer")
+def _discover_refillable(patient_id: str) -> str | None:
+    """Find a medication whose refill the MCP will auto-APPROVE (active, not
+    controlled, refills remaining), so the test doesn't hardcode seed data that
+    can drift between databases. Synthetic seed data only."""
+    from src.orchestration.mcp import build_ehr_toolset
+
+    async def _run() -> str | None:
+        server = build_ehr_toolset(patient_id)
+        async with server:
+            rx = await server.direct_call_tool(
+                "list_patient_prescriptions", {"patient_id": patient_id}
+            )
+            for p in (rx or {}).get("prescriptions", []):
+                if (
+                    p.get("status") == "ACTIVE"
+                    and not p.get("is_controlled_substance")
+                    and (p.get("refills_remaining") or 0) > 0
+                ):
+                    return p.get("medication")
+        return None
+
+    return _run_in_fresh_loop(_run())
 
 
 def _next_weekday(days_ahead: int = 2) -> str:
@@ -207,16 +233,21 @@ def test_scheduling_flow(chainlit_base_url: str, page: Page) -> None:
 @pytest.mark.integration
 @requires_env
 def test_refill_flow(chainlit_base_url: str, page: Page) -> None:
-    # PAT-003 / metformin: a patient+drug not depleted by other runs (an approved
-    # refill needs refills remaining; repeated refills eventually hit the pending
-    # gate).
+    # Discover a medication the refill engine will auto-APPROVE instead of
+    # hardcoding seed data: a previous hardcoded pick (metformin for PAT-003)
+    # stopped existing in the seed, and the agent -- correctly -- escalated a
+    # "medication not in the record" dead-end, failing the test.
+    medication = _discover_refillable("PAT-001")
+    if not medication:
+        pytest.skip("no auto-approvable prescription for PAT-001 in the EHR seed")
+
     _open(page, chainlit_base_url)
-    _identify(page, "Robert Johnson", "555-0103", "ID-100003")
+    _identify(page, "John Smith", "555-0101", "ID-100001")
     _expect_card(
         page,
-        "Necesito renovar mi medicamento metformina.",
+        f"Necesito renovar mi medicamento {medication}.",
         "Refill approved",  # the RefillCard title
-        "Si, procede a renovar la metformina ahora.",
+        f"Si, procede a renovar {medication} ahora.",
     )
     # The session-usage donut card rendered in the sidebar (title present means the
     # custom element loaded without a module error).

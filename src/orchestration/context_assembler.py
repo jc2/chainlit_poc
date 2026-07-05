@@ -16,7 +16,10 @@ from src.orchestration.models import PatientProfile
 
 
 async def build_patient_profile(
-    patient_identifier: str, recent_transcript: str = "", current_datetime: str = ""
+    patient_identifier: str,
+    recent_transcript: str = "",
+    current_datetime: str = "",
+    current_date: str = "",
 ) -> PatientProfile:
     """Build the per-turn patient snapshot injected into the agents as deps.
 
@@ -26,10 +29,12 @@ async def build_patient_profile(
 
     ``recent_transcript`` is the rolling conversation context (memory) the agents
     weave into their prompts; it is not persistent patient data. ``current_datetime``
-    is the turn's shared 'now' for relative-date resolution.
+    (human-readable) and ``current_date`` (ISO) are the turn's shared 'now' for
+    relative-date resolution, derived from one single instant.
     """
     return PatientProfile(
         patient_identifier=patient_identifier,
         recent_transcript=recent_transcript,
         current_datetime=current_datetime,
+        current_date=current_date,
     )
