@@ -35,8 +35,15 @@ AVAILABLE_MODELS = [
 ]
 
 # Extended thinking budget (tokens). Multi-step tool agents need headroom.
+# Thinking budget defines the maximum tokens allotted for reasoning step processing.
+# 'low' is used for fast/simple responses, 'medium' is the default for standard reasoning,
+# and 'high' provides a substantial budget for complex, multi-step problem solving.
 _THINKING_BUDGET = {"low": 2048, "medium": 6144, "high": 12288}
+
+# Default maximum tokens to request when thinking is disabled or not applicable.
 _DEFAULT_MAX_TOKENS = 8192
+
+# Additional token headroom guaranteed for the final answer text in addition to the thinking budget.
 _ANSWER_HEADROOM = 8192
 
 

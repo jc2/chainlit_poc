@@ -68,11 +68,26 @@ requires_env = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(scope="session")
+def browser_context_args(browser_context_args):
+    """Pin the browser UI language to English. Chainlit localizes its built-in
+    strings from the browser locale, so on a non-English machine the composer
+    renders "Escribe tu mensaje aquí..." and the English placeholder selector in
+    ``_open`` times out. Pinning en-US makes these selectors deterministic
+    regardless of the OS/browser locale (the milestone cards are English already)."""
+    return {**browser_context_args, "locale": "en-US"}
+
+
 @pytest.fixture(autouse=True)
 def _pause_when_headed(page: Page, request: pytest.FixtureRequest):
     yield
     if request.config.getoption("--headed", default=False) and _PAUSE_SECONDS > 0:
-        page.wait_for_timeout(_PAUSE_SECONDS * 1000)
+        # Best effort: if the test already failed the page may be closed, and the
+        # pause must not turn that into a second (teardown) error.
+        try:
+            page.wait_for_timeout(_PAUSE_SECONDS * 1000)
+        except Exception:  # noqa: BLE001 - cosmetic pause only
+            pass
 
 
 # ---------------------------------------------------------------------------

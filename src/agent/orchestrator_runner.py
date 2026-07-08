@@ -38,6 +38,9 @@ from src.orchestration.streaming import TurnContext, UsageAcc
 
 log = get_logger(__name__)
 
+# Sentinel object placed in the queue to signal to the consumer loop
+# that the orchestrator driver task has finished (either successfully or with an error),
+# allowing the async generator to cleanly exit the listening loop.
 _SENTINEL = object()
 
 # How many recent messages to weave into the agents' prompts as memory.
@@ -104,7 +107,7 @@ class OrchestratorRunner(AgentRunner):
         user_message: str,
         history: list[ConversationTurn],  # unused: memory lives in `state`
         options: RunOptions,
-        state: Any = None,
+        state: OrchestrationState | None = None,
     ) -> AsyncIterator[AgentEvent]:
         yield RunStarted(model=options.model)
 
@@ -113,6 +116,7 @@ class OrchestratorRunner(AgentRunner):
         queue: asyncio.Queue = asyncio.Queue()
 
         async def sink(event: AgentEvent) -> None:
+            """Receives events from the orchestrator and puts them in the queue for real-time streaming."""
             await queue.put(event)
 
         # One instant for the whole turn: every agent prompt derives both the

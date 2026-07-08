@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "e2e: UI tests (headed browser)",
+      "detail": "Run the Playwright browser e2e in a real terminal (NOT the debugger). Playwright's sync API is incompatible with debugpy, so these must run as a task, not a launch config.",
+      "type": "shell",
+      "command": "make test-view",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "e2e: UI tests (headless)",
+      "detail": "Same browser e2e, headless and without slow-motion — faster, no visible window.",
+      "type": "shell",
+      "command": "PYTHONPATH=. uv run pytest tests/integration/test_ui_e2e.py -v",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    }
+  ]
+}

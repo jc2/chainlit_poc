@@ -108,12 +108,15 @@ class Handoff(BaseModel):
     exact text handed to the specialist."""
 
     type: Literal["handoff"] = "handoff"
-    source: str
-    target: str
-    intent: str | None = None
-    mode: Literal["classified", "sticky"] = "classified"
-    context: str = ""
-    patient_id: str | None = None
+    source: str = Field(description="The agent initiating the handoff (e.g., triage / router).")
+    target: str = Field(description="The target specialist agent receiving control.")
+    intent: str | None = Field(default=None, description="The detected user intent or reason for handoff.")
+    mode: Literal["classified", "sticky"] = Field(
+        default="classified",
+        description="Routing mode: 'classified' for dynamic context seeding, 'sticky' for resuming a locked agent.",
+    )
+    context: str = Field(default="", description="The exact text or conversation segment passed to the specialist.")
+    patient_id: str | None = Field(default=None, description="The ID of the patient being handoff'ed, if established.")
 
 
 class Escalation(BaseModel):

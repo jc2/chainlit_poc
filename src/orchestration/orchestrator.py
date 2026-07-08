@@ -133,7 +133,11 @@ class OrchestrationState(BaseModel):
     id_history_bytes: bytes = b"[]"
     triage_history_bytes: bytes = b"[]"
     specialist_history_bytes: bytes = b"[]"
-    demographics: Dict[str, str] = Field(default_factory=dict)
+    # Demographic snapshot (reported_name, phone, identification_number) captured at identification.
+    demographics: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Demographic snapshot containing keys like reported_name, phone, identification_number.",
+    )
 
 
 class TurnInput(BaseModel):

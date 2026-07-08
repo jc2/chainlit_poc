@@ -83,6 +83,10 @@ def create_identification_agent(
         + build_datetime_block(current_datetime)
         + build_transcript_block(recent_transcript)
     )
+    # Agent[Deps, ResultType]:
+    # - `None` indicates this agent has no dependencies (deps). In pydantic-ai, deps represent injected runtime context.
+    #   Examples of deps include a database connection pool, custom API clients, or active user session info.
+    # - `IdentificationOutput` is the structured schema constraint that the agent's final response must conform to.
     agent: Agent[None, IdentificationOutput] = Agent(
         model,
         output_type=IdentificationOutput,  # type: ignore[arg-type]

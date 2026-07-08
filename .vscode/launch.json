@@ -31,24 +31,6 @@
       }
     },
     {
-      "name": "Pytest: e2e UI (headed, slow, pauses)",
-      "type": "debugpy",
-      "request": "launch",
-      "module": "pytest",
-      "args": [
-        "tests/integration/test_ui_e2e.py",
-        "-v",
-        "--headed",
-        "--slowmo",
-        "2000"
-      ],
-      "cwd": "${workspaceFolder}",
-      "console": "integratedTerminal",
-      "justMyCode": false,
-      "envFile": "${workspaceFolder}/.env",
-      "env": { "PYTHONPATH": "${workspaceFolder}" }
-    },
-    {
       "name": "Pytest: unit (fast, free)",
       "type": "debugpy",
       "request": "launch",

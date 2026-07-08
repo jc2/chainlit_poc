@@ -48,7 +48,12 @@ test-install: ## Install the Playwright Chromium browser
 	uv run playwright install chromium
 
 test: ## Run all tests (unit + integration; integration auto-skips without a key)
-	PYTHONPATH=. uv run pytest -v
+	# Two invocations on purpose: pytest-playwright's sync driver and pytest-asyncio
+	# can't share one process (the browser tests leave a running event loop that
+	# breaks async tests collected after them). Running unit and integration as
+	# separate processes keeps them isolated without any conftest workaround.
+	PYTHONPATH=. uv run pytest tests/unit -v
+	PYTHONPATH=. uv run pytest tests/integration -v
 
 test-unit: ## Run only unit tests (no network, no cost)
 	PYTHONPATH=. uv run pytest tests/unit -v

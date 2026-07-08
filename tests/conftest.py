@@ -1,4 +1,4 @@
-"""Pytest fixtures for the UI smoke test.
+"""Root pytest fixtures: test LLM key swap + the Chainlit UI subprocess.
 
 Boots the Chainlit app as a subprocess in headless mode on an ephemeral port.
 """
@@ -15,11 +15,22 @@ from pathlib import Path
 from typing import Iterator
 
 import pytest
+from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_TARGET = "src/ui/app.py"
 
 sys.path.insert(0, str(REPO_ROOT))
+
+# Tests bill against LITELLM_TEST_API_KEY (when set) so their spend is tracked
+# separately from app usage. Load .env and swap the key here, in the ROOT conftest:
+# pytest imports it before any test module (and any `src` import), and
+# `src/agent/llm.py` builds its LiteLLM provider from LITELLM_API_KEY at import
+# time. The e2e Chainlit subprocess inherits the swap via os.environ.copy().
+load_dotenv()
+_TEST_LLM_KEY = os.getenv("LITELLM_TEST_API_KEY", "").strip()
+if _TEST_LLM_KEY:
+    os.environ["LITELLM_API_KEY"] = _TEST_LLM_KEY
 
 
 def _free_port() -> int:
