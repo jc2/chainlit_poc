@@ -98,8 +98,14 @@ async def call_ehr_tool(
     and as a safety-net for ``report_human_escalation`` when there is no agent in
     the loop (e.g. the tool-less triage classifier, or a runtime failure).
     """
-    server = build_ehr_toolset(patient_id)
-    return await server.direct_call_tool(tool_name, args)
+    with logfire.span(
+        "call_ehr_tool (deterministic)",
+        tool_name=tool_name,
+        patient_id=patient_id,
+        args=args,
+    ):
+        server = build_ehr_toolset(patient_id)
+        return await server.direct_call_tool(tool_name, args)
 
 
 # ---------------------------------------------------------------------------
