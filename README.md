@@ -40,12 +40,9 @@ src/
 │   ├── identification_agent.py
 │   ├── triage_agent.py
 │   ├── specialists.py
-│   ├── agent_common.py     #   TurnContext + run_agent + prompts/policies shared by all agents
-│   ├── contracts.py        #   structured output DTOs (A2A pattern) + milestone cards
-│   ├── tool_results.py     #   typed parsing of MCP tool-result payloads
-│   ├── resilience.py       #   retry/timeout classification
-│   ├── llm.py              #   LiteLLM proxy model (shared by all agents)
-│   └── mcp.py              #   EHREngine MCPToolset + X-Patient-Id header
+│   ├── agent_common.py     #   ALL shared plumbing: LLM + MCP wiring, retries,
+│   │                       #   tool-result parsing, TurnContext, run_agent, policies
+│   └── contracts.py        #   structured output DTOs (A2A) + milestone cards + MCP_TOOLS
 └── ui/
     └── app.py              #   Chainlit entrypoint (renders reply + cards)
 ```

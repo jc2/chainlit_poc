@@ -18,16 +18,16 @@ from __future__ import annotations
 import os
 import socket
 import subprocess
-from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 import pytest
 from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict
 
 from src.config import get_settings
-from src.orchestration.mcp import call_ehr_tool
+from src.orchestration.agent_common import call_ehr_tool
 
 load_dotenv()
 
@@ -67,8 +67,9 @@ requires_env = pytest.mark.skipif(
 # ---------------------------------------------------------------------------
 # Seed identities (EHREngine `seed_data`): what the front desk verifies against.
 # ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class SeedPatient:
+class SeedPatient(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     patient_id: str
     name: str
     phone: str
@@ -85,8 +86,14 @@ class SeedPatient:
         }
 
 
-JOHN = SeedPatient("PAT-001", "John Smith", "555-0101", "ID-100001")
-ROBERT = SeedPatient("PAT-003", "Robert Johnson", "555-0103", "ID-100003")
+JOHN = SeedPatient(
+    patient_id="PAT-001", name="John Smith", phone="555-0101",
+    identification_number="ID-100001",
+)
+ROBERT = SeedPatient(
+    patient_id="PAT-003", name="Robert Johnson", phone="555-0103",
+    identification_number="ID-100003",
+)
 SEED_PATIENTS = (JOHN, ROBERT)
 
 

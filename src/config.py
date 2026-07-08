@@ -6,10 +6,10 @@ Framework-agnostic: only reads environment variables. No Chainlit imports.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from functools import lru_cache
 
 from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict
 
 load_dotenv(override=False)
 
@@ -21,8 +21,9 @@ _DEFAULT_LOGFIRE_TOKEN = (
 )
 
 
-@dataclass(frozen=True)
-class Settings:
+class Settings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     llm_model: str
     litellm_proxy_url: str
     litellm_api_key: str

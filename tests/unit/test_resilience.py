@@ -2,7 +2,7 @@
 
 from pydantic import ValidationError
 
-from src.orchestration.resilience import (
+from src.orchestration.agent_common import (
     is_structured_output_error,
     should_retry_agent_call,
 )

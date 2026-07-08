@@ -189,7 +189,7 @@ async def process_triage_message(
     profile: PatientProfile,
 ) -> tuple[TriageOutput, List[Any]]:
     """Pure interface for the Triage Agent."""
-    agent = create_triage_agent(ctx.model)
+    agent = create_triage_agent(ctx.llm)
     return await run_agent(
         agent, message, deps=profile, message_history=message_history, ctx=ctx
     )

@@ -167,7 +167,7 @@ def _discover_payer(patient_id: str) -> str | None:
     """Find an active payer for a patient via the EHR MCP, so the scheduling test
     is deterministic regardless of the (randomly seeded) insurance. Synthetic
     seed data only."""
-    from src.orchestration.mcp import build_ehr_toolset
+    from src.orchestration.agent_common import build_ehr_toolset
 
     async def _run() -> str | None:
         server = build_ehr_toolset(patient_id)
@@ -189,7 +189,7 @@ def _discover_refillable(patient_id: str) -> str | None:
     """Find a medication whose refill the MCP will auto-APPROVE (active, not
     controlled, refills remaining), so the test doesn't hardcode seed data that
     can drift between databases. Synthetic seed data only."""
-    from src.orchestration.mcp import build_ehr_toolset
+    from src.orchestration.agent_common import build_ehr_toolset
 
     async def _run() -> str | None:
         server = build_ehr_toolset(patient_id)

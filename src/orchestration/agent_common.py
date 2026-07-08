@@ -1,37 +1,214 @@
-"""Shared plumbing for every LLM agent.
+"""Everything the LLM agents share, in one place.
 
-One home for everything the agents have in common: the per-turn ``TurnContext``,
-the typed ``PatientProfile`` deps, the ``run_agent`` helper (timeout + retries),
-the prompt blocks (shared clock, rolling transcript) and the cross-agent
-policies with the validators that enforce them.
+Reading order for the sections below:
+1. LLM wiring          — the one model every agent runs on (LiteLLM proxy).
+2. EHR MCP wiring      — how tools reach EHREngine (Zero-Trust X-Patient-Id).
+3. Retry policy        — which failures are transient and worth retrying.
+4. Tool-result parsing — "did the tool really run and succeed?" helpers.
+5. PatientProfile      — the typed deps injected into every agent.
+6. TurnContext         — per-turn model/clock/transcript + milestone cards.
+7. run_agent           — the single runner (timeout + retries) for all agents.
+8. Prompt blocks       — shared clock + rolling-transcript prompt sections.
+9. Policies            — cross-agent prompt policies and their validators.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
-from dataclasses import dataclass, field
+import json
 from datetime import datetime
-from typing import Any
+from functools import lru_cache
+from typing import Any, Dict, Iterator, List, Optional
 
+import httpx
 import logfire
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
+from pydantic_ai.providers.litellm import LiteLLMProvider
 
 from src.config import get_settings
 from src.orchestration.contracts import MilestoneCard, NeedsHumanEscalation
-from src.orchestration.llm import build_model_settings, get_model
-from src.orchestration.resilience import should_retry_agent_call
-from src.orchestration.tool_results import tool_returned_success
+
+# ---------------------------------------------------------------------------
+# 1. LLM wiring — the POC runs ONE fixed model (LLM_MODEL in .env) through the
+#    Headroom LiteLLM proxy (default http://localhost:8787).
+# ---------------------------------------------------------------------------
+_MAX_TOKENS = 8192
+
+# Connect must fail fast; read is uncapped so long agent runs aren't cut short —
+# the wall-clock timeout lives in run_agent (asyncio.wait_for).
+_http_client = httpx.AsyncClient(
+    timeout=httpx.Timeout(connect=15.0, read=None, write=30.0, pool=10.0)
+)
 
 
+def _proxy_base_url() -> str:
+    """Normalize the LiteLLM proxy URL for the OpenAI-compatible client."""
+    url = get_settings().litellm_proxy_url.rstrip("/")
+    return url if url.endswith("/v1") else f"{url}/v1"
+
+
+@lru_cache(maxsize=1)
+def get_model() -> OpenAIChatModel:
+    provider = LiteLLMProvider(
+        api_base=_proxy_base_url(),
+        api_key=get_settings().litellm_api_key or "litellm-placeholder",
+        http_client=_http_client,
+    )
+    return OpenAIChatModel(get_settings().llm_model, provider=provider)
+
+
+def build_model_settings() -> OpenAIChatModelSettings:
+    return OpenAIChatModelSettings(
+        max_tokens=_MAX_TOKENS, temperature=get_settings().temperature
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. EHR MCP wiring (Zero-Trust identity channel) — the patient identity is
+#    injected on a TRUSTED channel, the X-Patient-Id HTTP header, not as an
+#    LLM-supplied argument the model could hallucinate or be prompt-injected
+#    into. The EHR server enforces that the patient_id a tool operates on
+#    matches this header (defense in depth).
+# ---------------------------------------------------------------------------
+def build_ehr_toolset(patient_id: Optional[str] = None) -> MCPToolset:
+    """Build a per-turn EHR toolset (opened/closed via ``async with`` by the
+    caller, so each run is a clean, leak-free MCP session).
+
+    When ``patient_id`` is given, the X-Patient-Id header scopes every call to
+    that patient. When it is None (the identification step, before we know who
+    the patient is), no header is sent -- only ``identify_patient`` is used
+    there, which is not patient-scoped.
+    """
+    headers = {"X-Patient-Id": patient_id} if patient_id else None
+    return MCPToolset(get_settings().ehr_mcp_url, headers=headers)
+
+
+async def call_ehr_tool(
+    tool_name: str, args: dict[str, Any], patient_id: Optional[str] = None
+) -> Any:
+    """Call a single EHR MCP tool deterministically (no LLM).
+
+    Used by the orchestrator for control-flow tools (``check_pending_escalation``)
+    and as a safety-net for ``report_human_escalation`` when there is no agent in
+    the loop (e.g. the tool-less triage classifier, or a runtime failure).
+    """
+    server = build_ehr_toolset(patient_id)
+    return await server.direct_call_tool(tool_name, args)
+
+
+# ---------------------------------------------------------------------------
+# 3. Retry policy — which exceptions run_agent should retry.
+# ---------------------------------------------------------------------------
+# Substrings that mark a transient provider failure when the error arrives as a
+# plain ``ModelAPIError`` (no HTTP status code). Some provider paths map
+# 'overloaded_error' / 5xx to ``ModelAPIError`` instead of ``ModelHTTPError``, so a
+# status-code-only check would miss them and (wrongly) escalate to a human.
+_TRANSIENT_API_MARKERS = (
+    "overloaded",
+    "rate_limit",
+    "rate limit",
+    "service_unavailable",
+    "service unavailable",
+    "timeout",
+    "timed out",
+    "internal server error",
+    "api_error",
+    "502",
+    "503",
+    "504",
+    "529",
+)
+
+
+def is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException, httpx.NetworkError)):
+        return True
+    # ModelHTTPError is a subclass of ModelAPIError, so check it first (status code).
+    if isinstance(exc, ModelHTTPError):
+        return exc.status_code in {408, 429, 500, 502, 503, 504, 529}
+    if isinstance(exc, ModelAPIError):
+        msg = (getattr(exc, "message", "") or str(exc)).lower()
+        return any(marker in msg for marker in _TRANSIENT_API_MARKERS)
+    return False
+
+
+def is_structured_output_error(exc: BaseException) -> bool:
+    """True when the model returned a malformed union envelope (e.g. kind='Need More Info')."""
+    return isinstance(exc, (KeyError, ValidationError))
+
+
+def should_retry_agent_call(exc: BaseException) -> bool:
+    return is_retryable(exc) or is_structured_output_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# 4. Tool-result parsing — MCP transports hand a tool result back as a dict, a
+#    JSON string, or a Python-repr string depending on the hop. This is the ONE
+#    place that parses those payloads, so the output validators' "did the tool
+#    really run and succeed?" checks don't re-implement fragile sniffing.
+# ---------------------------------------------------------------------------
+def coerce_dict(content: Any) -> Optional[Dict[str, Any]]:
+    """Best-effort coerce a tool-return payload into a dict."""
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, str):
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                value = parser(content)
+            except (ValueError, SyntaxError, TypeError):
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def iter_tool_returns(messages: List[Any], tool_name: str) -> Iterator[ToolReturnPart]:
+    """Yield every ToolReturnPart for ``tool_name`` in a message history."""
+    for m in messages:
+        for part in getattr(m, "parts", []):
+            if isinstance(part, ToolReturnPart) and part.tool_name == tool_name:
+                yield part
+
+
+def tool_was_called(messages: List[Any], tool_name: str) -> bool:
+    """True iff ``tool_name`` returned at least once in this history."""
+    return next(iter_tool_returns(messages, tool_name), None) is not None
+
+
+def tool_returned_success(messages: List[Any], tool_name: str) -> bool:
+    """True iff some ``tool_name`` return in this history reports ``success=true``.
+
+    Parses the payload into a dict when possible; falls back to a substring
+    check only for string payloads that are neither JSON nor a Python literal.
+    """
+    for part in iter_tool_returns(messages, tool_name):
+        content = getattr(part, "content", None)
+        data = coerce_dict(content)
+        if data is not None:
+            if data.get("success") is True:
+                return True
+            continue
+        text = (content if isinstance(content, str) else str(content)).lower()
+        if '"success": true' in text or "'success': true" in text:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 5. PatientProfile — trusted per-turn snapshot injected into every agent via
+#    Pydantic AI deps.
+# ---------------------------------------------------------------------------
 class PatientProfile(BaseModel):
-    """Trusted per-turn snapshot injected into every agent via Pydantic AI deps.
-
-    ``patient_identifier`` comes from the backend (never the LLM) and flows to
+    """``patient_identifier`` comes from the backend (never the LLM) and flows to
     the MCP as the X-Patient-Id trusted header. The other fields are the turn's
     shared clock and rolling conversation memory, excluded from the LLM-visible
-    schema (they are woven into the prompts instead).
-    """
+    schema (they are woven into the prompts instead)."""
 
     patient_identifier: str = Field(
         description="Unique system ID for the patient (e.g. 'PAT-001')."
@@ -41,22 +218,25 @@ class PatientProfile(BaseModel):
     current_date: str = Field(default="", exclude=True)
 
 
-@dataclass
-class TurnContext:
-    """Everything one turn needs beyond the user message: the resolved model +
-    settings, the shared clock, the rolling transcript (cross-agent memory) and
-    the milestone cards the turn produces for the UI.
+# ---------------------------------------------------------------------------
+# 6. TurnContext — everything one turn needs beyond the user message.
+# ---------------------------------------------------------------------------
+class TurnContext(BaseModel):
+    """The resolved model + settings, the shared clock, the rolling transcript
+    (cross-agent memory) and the milestone cards the turn produces for the UI.
 
-    ``model`` stays None in unit tests (the agents are monkeypatched, so no
-    agent is ever built).
+    ``llm`` stays None in unit tests (the agents are monkeypatched, so no agent
+    is ever built).
     """
 
-    model: Any = None
-    model_settings: Any = None
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    llm: Any = None
+    llm_settings: Any = None
     recent_transcript: str = ""
     current_datetime: str = ""
     current_date: str = ""
-    cards: list[MilestoneCard] = field(default_factory=list)
+    cards: List[MilestoneCard] = Field(default_factory=list)
 
     @classmethod
     def for_turn(cls, recent_transcript: str = "") -> "TurnContext":
@@ -67,8 +247,8 @@ class TurnContext:
         tz = now.strftime("%Z") or now.strftime("%z")
         stamp = now.strftime("%A, %Y-%m-%d %H:%M")
         return cls(
-            model=get_model(),
-            model_settings=build_model_settings(),
+            llm=get_model(),
+            llm_settings=build_model_settings(),
             recent_transcript=recent_transcript,
             current_datetime=f"{stamp} ({tz})" if tz else stamp,
             current_date=now.date().isoformat(),
@@ -87,6 +267,9 @@ class TurnContext:
         self.cards.append(MilestoneCard(kind=kind, props=props))
 
 
+# ---------------------------------------------------------------------------
+# 7. run_agent — the single runner every agent goes through.
+# ---------------------------------------------------------------------------
 async def run_agent(
     agent: Agent,
     message: str,
@@ -112,8 +295,8 @@ async def run_agent(
                     message,
                     deps=deps,
                     message_history=message_history,
-                    model=ctx.model,
-                    model_settings=ctx.model_settings,
+                    model=ctx.llm,
+                    model_settings=ctx.llm_settings,
                     retries=settings.llm_output_retries,
                 ),
                 timeout=settings.llm_run_timeout_s,
@@ -137,7 +320,7 @@ async def run_agent(
 
 
 # ---------------------------------------------------------------------------
-# Prompt blocks shared by every agent
+# 8. Prompt blocks shared by every agent
 # ---------------------------------------------------------------------------
 def build_datetime_block(current_datetime: str) -> str:
     """Format the turn's 'now' as a prompt block so every agent shares the SAME
@@ -169,7 +352,7 @@ def build_transcript_block(recent_transcript: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Cross-agent policies + the validators that enforce them
+# 9. Cross-agent policies + the validators that enforce them
 # ---------------------------------------------------------------------------
 # Shared escalation policy injected into every agent that can escalate. Escalation
 # is a LAST RESORT: agents must first try to resolve obstacles WITH the patient

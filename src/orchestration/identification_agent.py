@@ -16,13 +16,13 @@ from src.orchestration.agent_common import (
     ESCALATION_INSTRUCTION,
     TurnContext,
     build_datetime_block,
+    build_ehr_toolset,
     build_transcript_block,
     require_real_escalation,
     run_agent,
+    tool_returned_success,
 )
 from src.orchestration.contracts import IdentificationOutput, PatientIdentified, output_kind_hint
-from src.orchestration.mcp import build_ehr_toolset
-from src.orchestration.tool_results import tool_returned_success
 
 _SYSTEM_PROMPT = (
     f"{output_kind_hint(IdentificationOutput)}\n"
@@ -104,7 +104,7 @@ async def process_identification_message(
     """
     server = build_ehr_toolset(None)
     agent = create_identification_agent(
-        ctx.model, server, ctx.recent_transcript, ctx.current_datetime
+        ctx.llm, server, ctx.recent_transcript, ctx.current_datetime
     )
     async with server:
         return await run_agent(

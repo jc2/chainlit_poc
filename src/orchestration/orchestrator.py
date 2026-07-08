@@ -32,7 +32,12 @@ from pydantic import BaseModel, Field
 from pydantic_ai.messages import ToolReturnPart
 
 from src.config import get_settings
-from src.orchestration.agent_common import TurnContext
+from src.orchestration.agent_common import (
+    TurnContext,
+    call_ehr_tool,
+    coerce_dict,
+    is_retryable,
+)
 from src.orchestration.contracts import (
     AppointmentBooked,
     BillingInfo,
@@ -49,15 +54,12 @@ from src.orchestration.contracts import (
     TriageIntent,
 )
 from src.orchestration.identification_agent import process_identification_message
-from src.orchestration.mcp import call_ehr_tool
-from src.orchestration.resilience import is_retryable
 from src.orchestration.specialists import (
     process_billing_message,
     process_clinical_triage_message,
     process_refill_message,
     process_scheduling_message,
 )
-from src.orchestration.tool_results import coerce_dict
 from src.orchestration.triage_agent import (
     TriageResult,
     looks_like_billing_question,
@@ -277,11 +279,11 @@ SpecialistHandler = Callable[..., Awaitable[Tuple[Any, List[Any]]]]
 
 
 def _specialist_handlers() -> Dict[TriageIntent, SpecialistHandler]:
-    """intent -> ``process_*`` handler, the dispatch side of CONTRACT_REGISTRY.
+    """intent -> ``process_*`` handler, the dispatch side of ``MCP_TOOLS``.
 
     Built at CALL time (not import time) so the handler names resolve against the
     module globals — tests monkeypatch ``orch.process_*`` and must keep working.
-    A contract test asserts this map covers every intent the registry wires.
+    A contract test asserts this map covers every intent MCP_TOOLS wires.
     """
     return {
         TriageIntent.SCHEDULING: process_scheduling_message,

@@ -1,7 +1,7 @@
 """Specialist Agents for Triage Routing.
 
 Each specialist = one Pydantic AI Agent + scoped MCP toolset + structured output
-Union. **Least privilege**: prompt lists only the tools from CONTRACT_REGISTRY;
+Union. **Least privilege**: prompt lists only the tools from MCP_TOOLS;
 the model can't call tools it wasn't given (and shouldn't need).
 
 Every `process_*` follows the canonical shape: build a per-turn EHR toolset
@@ -28,12 +28,15 @@ from src.orchestration.agent_common import (
     PatientProfile,
     TurnContext,
     build_datetime_block,
+    build_ehr_toolset,
     build_transcript_block,
     require_real_escalation,
     run_agent,
+    tool_returned_success,
+    tool_was_called,
 )
 from src.orchestration.contracts import (
-    CONTRACT_REGISTRY,
+    MCP_TOOLS,
     AppointmentBooked,
     BillingInfo,
     BillingOutput,
@@ -43,8 +46,6 @@ from src.orchestration.contracts import (
     TriageIntent,
     output_kind_hint,
 )
-from src.orchestration.mcp import build_ehr_toolset
-from src.orchestration.tool_results import tool_returned_success, tool_was_called
 
 
 def _today_iso(profile: PatientProfile) -> str:
@@ -55,12 +56,11 @@ def _today_iso(profile: PatientProfile) -> str:
 
 
 def _tools_line(intent: TriageIntent) -> str:
-    """The exact EHR MCP tools this agent is expected to use (from the contract),
+    """The exact EHR MCP tools this agent is expected to use (from MCP_TOOLS),
     injected into the prompt so the agent knows its available toolbox."""
-    tools = CONTRACT_REGISTRY[intent].mcp_tools
     return (
         "Your available EHR MCP tools (call them; do not invent data): "
-        + ", ".join(tools)
+        + ", ".join(MCP_TOOLS[intent])
         + "."
     )
 
@@ -200,7 +200,7 @@ async def process_scheduling_message(
     profile: PatientProfile,
 ) -> tuple[SchedulingOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_scheduling_agent(ctx.model, server)
+    agent = create_scheduling_agent(ctx.llm, server)
     async with server:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
@@ -278,7 +278,7 @@ async def process_refill_message(
     profile: PatientProfile,
 ) -> tuple[RefillOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_refill_agent(ctx.model, server)
+    agent = create_refill_agent(ctx.llm, server)
     async with server:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
@@ -339,7 +339,7 @@ async def process_billing_message(
     profile: PatientProfile,
 ) -> tuple[BillingOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_billing_agent(ctx.model, server)
+    agent = create_billing_agent(ctx.llm, server)
     async with server:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
@@ -423,7 +423,7 @@ async def process_clinical_triage_message(
     profile: PatientProfile,
 ) -> tuple[ClinicalTriageOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_clinical_triage_agent(ctx.model, server)
+    agent = create_clinical_triage_agent(ctx.llm, server)
     async with server:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx

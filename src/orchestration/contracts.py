@@ -38,19 +38,6 @@ class TriageIntent(str, Enum):
     OTHER = "OTHER"
 
 
-class AgentContract(BaseModel):
-    """Declares how a specific TriageIntent is served."""
-
-    intent: TriageIntent = Field(description="The intent triggering this contract.")
-    specialist_agent: str = Field(description="The specialist handling the request.")
-    output_type: Any = Field(
-        default=None, description="The expected Pydantic output model (or Union)."
-    )
-    mcp_tools: list[str] = Field(
-        default_factory=list, description="MCP tools the agent requires."
-    )
-
-
 # -------------------------------------------------------------------------
 # UI milestone cards
 # -------------------------------------------------------------------------
@@ -284,59 +271,35 @@ ClinicalTriageOutput = Union[
 
 
 # -------------------------------------------------------------------------
-# The Contract Registry: source of truth for intent routing.
+# Intent -> EHR MCP tools (least privilege): the exact toolbox each specialist
+# may use, injected into its prompt. OTHER has no specialist (the orchestrator
+# answers small talk itself), so it has no entry here.
 # -------------------------------------------------------------------------
-CONTRACT_REGISTRY: dict[TriageIntent, AgentContract] = {
-    TriageIntent.SCHEDULING: AgentContract(
-        intent=TriageIntent.SCHEDULING,
-        specialist_agent="SchedulingAgent",
-        output_type=SchedulingOutput,
-        mcp_tools=[
-            "verify_insurance_eligibility",
-            "check_provider_availability",
-            "schedule_appointment",
-            "list_insurance_payers",
-            "list_medical_specialties",
-            "report_human_escalation",
-        ],
-    ),
-    TriageIntent.REFILL: AgentContract(
-        intent=TriageIntent.REFILL,
-        specialist_agent="RefillAgent",
-        output_type=RefillOutput,
-        mcp_tools=[
-            "list_patient_prescriptions",
-            "request_medication_refill",
-            "check_refill_status",
-            "report_human_escalation",
-        ],
-    ),
-    TriageIntent.BILLING_QUESTION: AgentContract(
-        intent=TriageIntent.BILLING_QUESTION,
-        specialist_agent="BillingAgent",
-        output_type=BillingOutput,
-        mcp_tools=[
-            "verify_insurance_eligibility",
-            "estimate_visit_cost",
-            "report_human_escalation",
-        ],
-    ),
-    TriageIntent.SAME_DAY_SICK: AgentContract(
-        intent=TriageIntent.SAME_DAY_SICK,
-        specialist_agent="ClinicalTriageAgent",
-        output_type=ClinicalTriageOutput,
-        mcp_tools=[
-            "verify_insurance_eligibility",
-            "list_medical_specialties",
-            "check_provider_availability",
-            "schedule_appointment",
-            "report_human_escalation",
-        ],
-    ),
-    TriageIntent.OTHER: AgentContract(
-        intent=TriageIntent.OTHER,
-        specialist_agent="GeneralInquiryAgent",
-        output_type=None,
-        mcp_tools=[],
-    ),
+MCP_TOOLS: dict[TriageIntent, list[str]] = {
+    TriageIntent.SCHEDULING: [
+        "verify_insurance_eligibility",
+        "check_provider_availability",
+        "schedule_appointment",
+        "list_insurance_payers",
+        "list_medical_specialties",
+        "report_human_escalation",
+    ],
+    TriageIntent.REFILL: [
+        "list_patient_prescriptions",
+        "request_medication_refill",
+        "check_refill_status",
+        "report_human_escalation",
+    ],
+    TriageIntent.BILLING_QUESTION: [
+        "verify_insurance_eligibility",
+        "estimate_visit_cost",
+        "report_human_escalation",
+    ],
+    TriageIntent.SAME_DAY_SICK: [
+        "verify_insurance_eligibility",
+        "list_medical_specialties",
+        "check_provider_availability",
+        "schedule_appointment",
+        "report_human_escalation",
+    ],
 }

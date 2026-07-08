@@ -12,7 +12,7 @@ from __future__ import annotations
 import src.orchestration.orchestrator as orch
 from src.orchestration.agent_common import TurnContext
 from src.orchestration.contracts import (
-    CONTRACT_REGISTRY,
+    MCP_TOOLS,
     AppointmentBooked,
     NeedMoreInfo,
     NeedsHumanEscalation,
@@ -207,10 +207,8 @@ async def test_refill_pending_review_terminal_releases_lock(monkeypatch):
 # Registry-backed dispatch (contract <-> handler drift guard)
 # ---------------------------------------------------------------------------
 def test_every_wired_intent_has_a_specialist_handler():
-    handlers = orch._specialist_handlers()
-    wired = {i for i, c in CONTRACT_REGISTRY.items() if c.output_type is not None}
-    # OTHER (output_type=None) intentionally stays unwired -> small-talk fallback.
-    assert set(handlers) == wired
+    # OTHER has no MCP_TOOLS entry on purpose -> small-talk fallback.
+    assert set(orch._specialist_handlers()) == set(MCP_TOOLS)
 
 
 # ---------------------------------------------------------------------------

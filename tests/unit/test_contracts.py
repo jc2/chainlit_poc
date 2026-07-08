@@ -4,7 +4,7 @@ No network, no LLM. These pin the routing vocabulary the orchestrator branches o
 """
 
 from src.orchestration.contracts import (
-    CONTRACT_REGISTRY,
+    MCP_TOOLS,
     AppointmentBooked,
     BillingInfo,
     BillingOutput,
@@ -34,13 +34,14 @@ def test_intents_exclude_rpm():
     assert "RPM_ANALYSIS" not in values
 
 
-def test_registry_covers_every_intent_and_has_no_rpm():
-    assert set(CONTRACT_REGISTRY.keys()) == set(TriageIntent)
+def test_mcp_tools_cover_every_specialist_intent_and_have_no_rpm():
+    # Every intent except OTHER (small talk, no specialist) has a toolbox.
+    assert set(MCP_TOOLS) == set(TriageIntent) - {TriageIntent.OTHER}
     # Billing now has a real cost tool (improvement over the reference).
-    assert "estimate_visit_cost" in CONTRACT_REGISTRY[TriageIntent.BILLING_QUESTION].mcp_tools
-    assert "check_refill_status" in CONTRACT_REGISTRY[TriageIntent.REFILL].mcp_tools
-    # No registry entry references RPM tools.
-    all_tools = {t for c in CONTRACT_REGISTRY.values() for t in c.mcp_tools}
+    assert "estimate_visit_cost" in MCP_TOOLS[TriageIntent.BILLING_QUESTION]
+    assert "check_refill_status" in MCP_TOOLS[TriageIntent.REFILL]
+    # No toolbox references RPM tools.
+    all_tools = {t for tools in MCP_TOOLS.values() for t in tools}
     assert "analyze_patient_monitoring" not in all_tools
 
 
