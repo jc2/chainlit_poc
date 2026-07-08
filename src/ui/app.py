@@ -1,4 +1,4 @@
-"""Chainlit entrypoint and lifecycle hooks (the consumer wiring).
+"""Chainlit entrypoint: a thin UI over the orchestration.
 
 Run with:  `chainlit run src/ui/app.py -w`
 
@@ -6,12 +6,10 @@ This is a customer-service channel for a health clinic:
 - No login. It is the AGENT's job to get the patient to identify themselves
   (the front-desk Identification step); there is no auth and no session
   persistence.
-- No model picker. The single model is fixed via `LLM_MODEL` in the environment.
-- No starters/shortcuts. The patient just starts talking and the agent figures
-  out what they need.
-
-The hooks build a `RunOptions` from settings, ask the `AgentRunner` for the event
-stream and hand it to the `ChainlitTurnRenderer`. They never import Pydantic AI.
+- No model picker, no settings panel. The model and temperature are fixed via
+  `.env` (`LLM_MODEL`, `LLM_TEMPERATURE`).
+- One turn = one user message in, one assistant message out (plus milestone
+  cards). All debugging/observability lives in Logfire, not in the UI.
 """
 
 from __future__ import annotations
@@ -24,30 +22,25 @@ _ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from typing import Any  # noqa: E402
-
 import chainlit as cl  # noqa: E402
+from chainlit.config import FILES_DIRECTORY  # noqa: E402
 
-from src.agent import OrchestratorRunner  # noqa: E402
-from src.config import get_settings  # noqa: E402
-from src.core import ConversationTurn, RunOptions  # noqa: E402
-from src.logging_setup import setup_logging  # noqa: E402
-from src.orchestration import OrchestrationState  # noqa: E402
-from src.ui.renderer import (  # noqa: E402
-    ChainlitTurnRenderer,
-    accumulate_usage,
-    ensure_files_dir,
-    settings_panel,
-    update_usage_sidebar,
-)
+from src.observability import setup_observability  # noqa: E402
+from src.orchestration import SessionState, TurnContext, run_turn  # noqa: E402
 
-# Console logging for the agent flow (level via LOG_LEVEL env; default INFO).
-setup_logging()
+setup_observability()
 
-# The runner is stateless. Per-conversation agentic state lives in the session:
-# - OrchestrationState: patient_id, sticky-routing lock, 3 isolated LLM histories
-# - transcript: cross-agent plain-text memory (not the raw Pydantic AI logs)
-_runner = OrchestratorRunner()
+# Milestone kind -> the React CustomElement (public/elements/<Name>.jsx) shown inline.
+_MILESTONE_ELEMENTS = {
+    "patient": "PatientCard",
+    "appointment": "AppointmentCardV2",
+    "refill": "RefillCardV2",
+    "cost": "CostCard",
+    "escalation": "EscalationCard",
+}
+
+# How many recent transcript lines the agents get as cross-turn memory.
+_TRANSCRIPT_LIMIT = 20
 
 # Health-center greeting. Shown before the patient writes anything (so before we
 # know their language); kept short and bilingual. From the first message on, the
@@ -65,69 +58,48 @@ GREETING = (
 )
 
 
-def _default_settings() -> dict[str, Any]:
-    s = get_settings()
-    return {
-        "reasoning_effort": s.reasoning_effort,
-        "temperature": s.temperature,
-        "debug": False,
-    }
-
-
-def _options() -> RunOptions:
-    s = {**_default_settings(), **(cl.user_session.get("settings") or {})}
-    # The model is fixed (no in-UI picker): always the one configured in LLM_MODEL.
-    return RunOptions(
-        model=get_settings().llm_model,
-        reasoning_effort=s["reasoning_effort"],
-        temperature=float(s["temperature"]),
-    )
+def ensure_files_dir() -> None:
+    """Chainlit persists CustomElement content under `.files/<session>/` using
+    mkdir(exist_ok=True) WITHOUT parents=True; if `.files/` is missing at runtime
+    that raises and widgets vanish. Recreate it defensively."""
+    try:
+        FILES_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
 
 
 @cl.on_chat_start
 async def on_chat_start() -> None:
     ensure_files_dir()
-    cl.user_session.set("settings", _default_settings())
-    # patient_id starts unknown: the agent's Identification step collects it.
-    cl.user_session.set("orchestration", OrchestrationState())
-    # Rolling plain-text conversation, used as cross-agent memory (injected into
-    # every agent's prompt). Kept here in the session; no DB persistence.
+    # Per-conversation agentic state: patient identity, Sticky-Routing lock and
+    # the three isolated LLM histories. Mutated in place by run_turn.
+    cl.user_session.set("state", SessionState())
+    # Rolling plain-text conversation ("role: text" lines), injected into every
+    # agent's prompt as cross-agent memory. No DB persistence.
     cl.user_session.set("transcript", [])
-    # Cumulative token/cost totals for the whole session (shown in the sidebar).
-    cl.user_session.set("usage_totals", {})
-    await settings_panel(_default_settings())
-    await update_usage_sidebar({})
     await cl.Message(content=GREETING).send()
-
-
-@cl.on_settings_update
-async def on_settings_update(settings: dict[str, Any]) -> None:
-    merged = {**_default_settings(), **(cl.user_session.get("settings") or {}), **settings}
-    cl.user_session.set("settings", merged)
 
 
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
     ensure_files_dir()
-    state: OrchestrationState = cl.user_session.get("orchestration") or OrchestrationState()
-    transcript: list[ConversationTurn] = cl.user_session.get("transcript") or []
-    options = _options()
-    debug = bool((cl.user_session.get("settings") or {}).get("debug"))
+    state: SessionState = cl.user_session.get("state") or SessionState()
+    transcript: list[str] = cl.user_session.get("transcript") or []
 
-    renderer = ChainlitTurnRenderer(debug=debug)
-    # The runner mutates `state` in place (identity, Sticky-Routing lock + isolated
-    # histories); the `transcript` is the cross-agent memory woven into prompts.
-    await renderer.consume(_runner.run(message.content, transcript, options, state))
-    cl.user_session.set("orchestration", state)
+    ctx = TurnContext.for_turn("\n".join(transcript[-_TRANSCRIPT_LIMIT:]))
+    try:
+        result = await run_turn(message.content, state, ctx)
+    except Exception as exc:  # noqa: BLE001 - even the escalation fallback failed
+        await cl.Message(content=f"An error occurred: `{exc}`").send()
+        return
+
+    elements = [
+        cl.CustomElement(name=_MILESTONE_ELEMENTS[card.kind], props=card.props, display="inline")
+        for card in result.cards
+    ]
+    await cl.Message(content=result.reply, elements=elements).send()
 
     # Grow the rolling transcript with this exchange (memory for the next turns).
-    transcript.append(ConversationTurn(role="user", content=message.content))
-    transcript.append(ConversationTurn(role="assistant", content=renderer.answer_text))
+    transcript += [f"user: {message.content}", f"assistant: {result.reply}"]
     cl.user_session.set("transcript", transcript)
-
-    # Accumulate this turn's tokens/cost into the session totals and refresh the
-    # sidebar.
-    if renderer.metrics is not None:
-        totals = accumulate_usage(cl.user_session.get("usage_totals") or {}, renderer.metrics)
-        cl.user_session.set("usage_totals", totals)
-        await update_usage_sidebar(totals)
+    cl.user_session.set("state", state)

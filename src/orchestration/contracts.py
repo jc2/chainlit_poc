@@ -12,7 +12,7 @@ so language choice stays with the agent, not hardcoded templates.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional, Union, get_args, get_origin
+from typing import Any, Literal, Optional, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -49,6 +49,18 @@ class AgentContract(BaseModel):
     mcp_tools: list[str] = Field(
         default_factory=list, description="MCP tools the agent requires."
     )
+
+
+# -------------------------------------------------------------------------
+# UI milestone cards
+# -------------------------------------------------------------------------
+class MilestoneCard(BaseModel):
+    """A rich inline UI card for a key moment (patient identified, appointment
+    booked, refill approved, cost estimated, escalation filed). ``kind`` selects
+    the React element in ``public/elements``; ``props`` are its data."""
+
+    kind: Literal["patient", "appointment", "refill", "cost", "escalation"]
+    props: dict[str, Any] = Field(default_factory=dict)
 
 
 # -------------------------------------------------------------------------

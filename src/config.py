@@ -13,17 +13,25 @@ from dotenv import load_dotenv
 
 load_dotenv(override=False)
 
+# Committed on purpose (POC): the project's Logfire write token, so observability
+# works out of the box. Override with LOGFIRE_TOKEN in .env if needed.
+_DEFAULT_LOGFIRE_TOKEN = (
+    "pylf_v2_us_ff900267-3a15-4e8f-81fd-bc34d78950c0_"
+    "5Mg18dsXtGy6CbZXZxQnYmyd7NKKgDZtf7mzlswKwLZM"
+)
+
 
 @dataclass(frozen=True)
 class Settings:
     llm_model: str
     litellm_proxy_url: str
     litellm_api_key: str
-    reasoning_effort: str
     temperature: float
     # EHREngine MCP (Streamable HTTP). Patient identity travels in X-Patient-Id.
     ehr_mcp_url: str
-    # Wall-clock cap per agent.iter() run (thinking + tools). Retry on timeout.
+    # Logfire write token: the app's only observability/debugging surface.
+    logfire_token: str
+    # Wall-clock cap per agent run (LLM + tools). Retried on timeout.
     llm_run_timeout_s: float
     # Total attempts per agent call (1 = no retry).
     llm_max_retries: int
@@ -39,9 +47,9 @@ def get_settings() -> Settings:
         llm_model=os.getenv("LLM_MODEL", "anthropic/haiku-4.5"),
         litellm_proxy_url=os.getenv("LITELLM_PROXY_URL", "http://localhost:8787"),
         litellm_api_key=os.getenv("LITELLM_API_KEY", ""),
-        reasoning_effort=os.getenv("LLM_REASONING_EFFORT", "medium"),
         temperature=float(os.getenv("LLM_TEMPERATURE", "0.7")),
         ehr_mcp_url=os.getenv("EHR_MCP_URL", "http://127.0.0.1:8010/mcp"),
+        logfire_token=os.getenv("LOGFIRE_TOKEN", _DEFAULT_LOGFIRE_TOKEN),
         llm_run_timeout_s=float(os.getenv("LLM_RUN_TIMEOUT_S", "180")),
         llm_max_retries=max(1, int(os.getenv("LLM_MAX_RETRIES", "2"))),
         llm_retry_wait_s=float(os.getenv("LLM_RETRY_WAIT_S", "2")),

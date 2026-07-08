@@ -33,7 +33,7 @@ from src.config import get_settings
 
 load_dotenv()
 
-# A long timeout: a turn with extended thinking + several MCP tool calls is slow.
+# A long timeout: a turn with several MCP tool calls is slow.
 _TURN_TIMEOUT = 150_000
 _PAUSE_SECONDS = float(os.getenv("E2E_PAUSE_SECONDS", "2"))
 
@@ -113,13 +113,14 @@ def _see(page: Page, text: str) -> None:
 
 
 def _turn(page: Page, text: str) -> None:
-    """Send a message and wait for the turn to FINISH. Every finished turn renders
-    a 'Tokens & cost' step, so we wait until one more of those appears -- a robust
-    idle signal that lets us safely send the next message."""
-    done = page.get_by_text("Tokens & cost")
-    before = done.count()
+    """Send a message and wait for the turn to FINISH. A turn renders exactly two
+    new message steps (the user's and the assistant's reply), so we wait until the
+    step count grows by two -- an idle signal that lets us safely send the next
+    message."""
+    steps = page.locator(".step")
+    before = steps.count()
     _send(page, text)
-    expect(done).to_have_count(before + 1, timeout=_TURN_TIMEOUT)
+    expect(steps).to_have_count(before + 2, timeout=_TURN_TIMEOUT)
 
 
 def _expect_card(page: Page, message: str, card_title: str, push: str) -> None:
@@ -264,9 +265,6 @@ def test_refill_flow(chainlit_base_url: str, page: Page) -> None:
         "Refill approved",  # the RefillCard title
         f"Si, procede a renovar {medication} ahora.",
     )
-    # The session-usage donut card rendered in the sidebar (title present means the
-    # custom element loaded without a module error).
-    _see(page, "Session usage")
 
 
 @pytest.mark.integration

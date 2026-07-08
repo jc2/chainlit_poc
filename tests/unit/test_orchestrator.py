@@ -4,12 +4,13 @@ and the A2A handler.
 The agents (identification, triage, specialists) are monkeypatched to return typed
 DTOs directly, so these tests run with NO LLM and NO MCP. They exercise the pure
 control flow: the identity gate, how the lock engages/releases, and how each DTO
-maps to the patient-facing reply + event.
+maps to the patient-facing reply + milestone cards.
 """
 
 from __future__ import annotations
 
 import src.orchestration.orchestrator as orch
+from src.orchestration.agent_common import TurnContext
 from src.orchestration.contracts import (
     CONTRACT_REGISTRY,
     AppointmentBooked,
@@ -22,24 +23,8 @@ from src.orchestration.contracts import (
     SlotsOffered,
     TriageIntent,
 )
-from src.orchestration.orchestrator import TurnInput, run_turn
-from src.orchestration.streaming import TurnContext, UsageAcc
+from src.orchestration.orchestrator import SessionState, run_turn
 from src.orchestration.triage_agent import TriageResult
-
-
-def test_usage_acc_estimates_reasoning_tokens_from_streamed_chars():
-    # Anthropic folds thinking into output_tokens and reports no reasoning count,
-    # so we estimate it from the streamed thinking text (~4 chars/token).
-    acc = UsageAcc()
-    acc.add_reasoning_chars(40)
-    assert acc.reasoning_tokens == 10
-    acc.add_reasoning_chars(0)  # no-op
-    assert acc.reasoning_tokens == 10
-
-
-def _ctx() -> TurnContext:
-    # model=None and no sink: no agent is ever built since the agents are mocked.
-    return TurnContext(model=None, model_settings=None, event_sink=None)
 
 
 def _fake(result):
@@ -62,10 +47,11 @@ async def test_unidentified_asks_for_id(monkeypatch):
     )
     monkeypatch.setattr(orch, "process_triage_message", _boom)
 
-    out = await run_turn(TurnInput(message="hola"), _ctx())  # patient_id None
+    state = SessionState()  # patient_id None
+    result = await run_turn("hola", state, TurnContext())
 
-    assert out.response_text == "Your patient id?"
-    assert out.patient_id is None  # still not identified
+    assert result.reply == "Your patient id?"
+    assert state.patient_id is None  # still not identified
 
 
 async def test_identification_sets_patient_id(monkeypatch):
@@ -73,11 +59,15 @@ async def test_identification_sets_patient_id(monkeypatch):
     monkeypatch.setattr(orch, "process_identification_message", _fake(ident))
     monkeypatch.setattr(orch, "process_triage_message", _boom)  # not this turn
 
-    out = await run_turn(TurnInput(message="soy PAT-007"), _ctx())
+    state = SessionState()
+    result = await run_turn("soy PAT-007", state, TurnContext())
 
-    assert out.patient_id == "PAT-007"
-    assert out.response_text == "Found you! How can I help?"
-    assert out.active_intent is None
+    assert state.patient_id == "PAT-007"
+    assert result.reply == "Found you! How can I help?"
+    assert state.active_intent is None
+    # Identification produces the patient milestone card.
+    assert [c.kind for c in result.cards] == ["patient"]
+    assert result.cards[0].props["patient_id"] == "PAT-007"
 
 
 async def test_identified_session_skips_identification(monkeypatch):
@@ -86,9 +76,9 @@ async def test_identified_session_skips_identification(monkeypatch):
         orch, "process_triage_message", _fake(NeedMoreInfo(clarification_question="How can I help?"))
     )
 
-    out = await run_turn(TurnInput(message="hi", patient_id="PAT-001"), _ctx())
+    result = await run_turn("hi", SessionState(patient_id="PAT-001"), TurnContext())
 
-    assert out.response_text == "How can I help?"
+    assert result.reply == "How can I help?"
 
 
 # ---------------------------------------------------------------------------
@@ -98,11 +88,12 @@ async def test_triage_needs_more_info_keeps_lock_open(monkeypatch):
     monkeypatch.setattr(
         orch, "process_triage_message", _fake(NeedMoreInfo(clarification_question="Which clinic?"))
     )
-    out = await run_turn(TurnInput(message="hi", patient_id="PAT-001"), _ctx())
+    state = SessionState(patient_id="PAT-001")
+    result = await run_turn("hi", state, TurnContext())
 
-    assert out.response_text == "Which clinic?"
-    assert out.active_intent is None  # stays in triage next turn
-    assert out.events == []
+    assert result.reply == "Which clinic?"
+    assert state.active_intent is None  # stays in triage next turn
+    assert result.cards == []
 
 
 async def test_triage_escalation_returns_patient_reply(monkeypatch):
@@ -112,11 +103,12 @@ async def test_triage_escalation_returns_patient_reply(monkeypatch):
         patient_reply="Te estoy conectando con una enfermera ahora mismo.",
     )
     monkeypatch.setattr(orch, "process_triage_message", _fake(esc))
-    out = await run_turn(TurnInput(message="dolor de pecho", patient_id="PAT-001"), _ctx())
+    state = SessionState(patient_id="PAT-001")
+    result = await run_turn("dolor de pecho", state, TurnContext())
 
-    assert out.response_text == "Te estoy conectando con una enfermera ahora mismo."
-    assert out.active_intent is None
-    assert out.events == [esc]
+    assert result.reply == "Te estoy conectando con una enfermera ahora mismo."
+    assert state.active_intent is None
+    assert [c.kind for c in result.cards] == ["escalation"]
 
 
 async def test_first_turn_classifies_then_offers_slots_keeps_lock(monkeypatch):
@@ -134,12 +126,13 @@ async def test_first_turn_classifies_then_offers_slots_keeps_lock(monkeypatch):
     monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
     monkeypatch.setattr(orch, "process_scheduling_message", _fake(slots))
 
-    out = await run_turn(TurnInput(message="cita cardiologia", patient_id="PAT-001"), _ctx())
+    state = SessionState(patient_id="PAT-001")
+    result = await run_turn("cita cardiologia", state, TurnContext())
 
-    assert out.response_text == "Tengo estos horarios: 09:00, 11:30. Cual prefieres?"
+    assert result.reply == "Tengo estos horarios: 09:00, 11:30. Cual prefieres?"
     # SlotsOffered is NON-terminal: the lock stays so the patient can pick a slot.
-    assert out.active_intent == TriageIntent.SCHEDULING
-    assert out.events == []
+    assert state.active_intent == TriageIntent.SCHEDULING
+    assert result.cards == []
 
 
 async def test_slot_pick_books_and_releases_lock(monkeypatch):
@@ -150,18 +143,12 @@ async def test_slot_pick_books_and_releases_lock(monkeypatch):
     )
     monkeypatch.setattr(orch, "process_scheduling_message", _fake(booked))
 
-    out = await run_turn(
-        TurnInput(
-            message="la de las 8:30",
-            patient_id="PAT-001",
-            active_intent=TriageIntent.SCHEDULING,
-        ),
-        _ctx(),
-    )
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.SCHEDULING)
+    result = await run_turn("la de las 8:30", state, TurnContext())
 
-    assert "agendada" in out.response_text
-    assert out.active_intent is None  # AppointmentBooked is terminal
-    assert out.events == [booked]
+    assert "agendada" in result.reply
+    assert state.active_intent is None  # AppointmentBooked is terminal
+    assert [c.kind for c in result.cards] == ["appointment"]
 
 
 async def test_sticky_routing_skips_triage_and_keeps_lock(monkeypatch):
@@ -172,13 +159,11 @@ async def test_sticky_routing_skips_triage_and_keeps_lock(monkeypatch):
         _fake(NeedMoreInfo(clarification_question="Which medication?")),
     )
 
-    out = await run_turn(
-        TurnInput(message="refill please", patient_id="PAT-001", active_intent=TriageIntent.REFILL),
-        _ctx(),
-    )
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.REFILL)
+    result = await run_turn("refill please", state, TurnContext())
 
-    assert out.response_text == "Which medication?"
-    assert out.active_intent == TriageIntent.REFILL  # non-terminal keeps the lock
+    assert result.reply == "Which medication?"
+    assert state.active_intent == TriageIntent.REFILL  # non-terminal keeps the lock
 
 
 async def test_sticky_specialist_terminal_releases_lock(monkeypatch):
@@ -190,14 +175,13 @@ async def test_sticky_specialist_terminal_releases_lock(monkeypatch):
     )
     monkeypatch.setattr(orch, "process_refill_message", _fake(approved))
 
-    out = await run_turn(
-        TurnInput(message="la de lisinopril", patient_id="PAT-001", active_intent=TriageIntent.REFILL),
-        _ctx(),
-    )
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.REFILL)
+    result = await run_turn("la de lisinopril", state, TurnContext())
 
-    assert out.response_text == "Tu resurtido de Lisinopril fue aprobado."
-    assert out.active_intent is None
-    assert out.events == [approved]
+    assert result.reply == "Tu resurtido de Lisinopril fue aprobado."
+    assert state.active_intent is None
+    assert [c.kind for c in result.cards] == ["refill"]
+    assert result.cards[0].props["status"] == "APPROVED"
 
 
 async def test_refill_pending_review_terminal_releases_lock(monkeypatch):
@@ -210,14 +194,13 @@ async def test_refill_pending_review_terminal_releases_lock(monkeypatch):
     )
     monkeypatch.setattr(orch, "process_refill_message", _fake(pending))
 
-    out = await run_turn(
-        TurnInput(message="refill oxycodone", patient_id="PAT-001", active_intent=TriageIntent.REFILL),
-        _ctx(),
-    )
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.REFILL)
+    result = await run_turn("refill oxycodone", state, TurnContext())
 
-    assert "pendiente" in out.response_text
-    assert out.active_intent is None
-    assert out.events == [pending]
+    assert "pendiente" in result.reply
+    assert state.active_intent is None
+    assert [c.kind for c in result.cards] == ["refill"]
+    assert result.cards[0].props["status"] == "PENDING"
 
 
 # ---------------------------------------------------------------------------
@@ -252,17 +235,11 @@ async def test_out_of_scope_on_sticky_lock_retriages_same_message(monkeypatch):
     monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
     monkeypatch.setattr(orch, "process_scheduling_message", _fake(slots))
 
-    out = await run_turn(
-        TurnInput(
-            message="mejor quiero una cita con cardiologia",
-            patient_id="PAT-001",
-            active_intent=TriageIntent.REFILL,
-        ),
-        _ctx(),
-    )
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.REFILL)
+    result = await run_turn("mejor quiero una cita con cardiologia", state, TurnContext())
 
-    assert out.response_text == "Tengo 09:00 disponible."
-    assert out.active_intent == TriageIntent.SCHEDULING  # old lock released, new one on
+    assert result.reply == "Tengo 09:00 disponible."
+    assert state.active_intent == TriageIntent.SCHEDULING  # old lock released, new one on
 
 
 async def test_out_of_scope_after_fresh_classification_falls_back(monkeypatch):
@@ -277,10 +254,11 @@ async def test_out_of_scope_after_fresh_classification_falls_back(monkeypatch):
     monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
     monkeypatch.setattr(orch, "process_refill_message", _fake(OutOfScope(reason="not a refill")))
 
-    out = await run_turn(TurnInput(message="algo raro", patient_id="PAT-001"), _ctx())
+    state = SessionState(patient_id="PAT-001")
+    result = await run_turn("algo raro", state, TurnContext())
 
-    assert out.response_text == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
-    assert out.active_intent is None
+    assert result.reply == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
+    assert state.active_intent is None
 
 
 async def test_out_of_scope_redirect_is_single_shot(monkeypatch):
@@ -298,13 +276,11 @@ async def test_out_of_scope_redirect_is_single_shot(monkeypatch):
         orch, "process_scheduling_message", _fake(OutOfScope(reason="still not mine"))
     )
 
-    out = await run_turn(
-        TurnInput(message="hmm", patient_id="PAT-001", active_intent=TriageIntent.REFILL),
-        _ctx(),
-    )
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.REFILL)
+    result = await run_turn("hmm", state, TurnContext())
 
-    assert out.response_text == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
-    assert out.active_intent is None
+    assert result.reply == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
+    assert state.active_intent is None
 
 
 def test_identification_summary_condenses_pending_items():
@@ -364,8 +340,9 @@ async def test_other_intent_releases_lock_gracefully(monkeypatch):
     )
     monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
 
-    out = await run_turn(TurnInput(message="hello there", patient_id="PAT-001"), _ctx())
+    state = SessionState(patient_id="PAT-001")
+    result = await run_turn("hello there", state, TurnContext())
 
-    assert out.response_text == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
-    assert out.active_intent is None
-    assert out.events == []
+    assert result.reply == orch._SMALLTALK_OR_UNSUPPORTED_MESSAGE
+    assert state.active_intent is None
+    assert result.cards == []

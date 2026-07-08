@@ -12,19 +12,17 @@ from typing import Any, List
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.mcp import MCPToolset
 
-from src.logging_setup import get_logger
-from src.orchestration.agent_common import ESCALATION_INSTRUCTION, require_real_escalation
-from src.orchestration.contracts import IdentificationOutput, PatientIdentified, output_kind_hint
-from src.orchestration.mcp import build_ehr_toolset
-from src.orchestration.streaming import (
+from src.orchestration.agent_common import (
+    ESCALATION_INSTRUCTION,
     TurnContext,
     build_datetime_block,
     build_transcript_block,
-    run_agent_streaming,
+    require_real_escalation,
+    run_agent,
 )
+from src.orchestration.contracts import IdentificationOutput, PatientIdentified, output_kind_hint
+from src.orchestration.mcp import build_ehr_toolset
 from src.orchestration.tool_results import tool_returned_success
-
-log = get_logger(__name__)
 
 _SYSTEM_PROMPT = (
     f"{output_kind_hint(IdentificationOutput)}\n"
@@ -83,10 +81,6 @@ def create_identification_agent(
         + build_datetime_block(current_datetime)
         + build_transcript_block(recent_transcript)
     )
-    # Agent[Deps, ResultType]:
-    # - `None` indicates this agent has no dependencies (deps). In pydantic-ai, deps represent injected runtime context.
-    #   Examples of deps include a database connection pool, custom API clients, or active user session info.
-    # - `IdentificationOutput` is the structured schema constraint that the agent's final response must conform to.
     agent: Agent[None, IdentificationOutput] = Agent(
         model,
         output_type=IdentificationOutput,  # type: ignore[arg-type]
@@ -112,14 +106,7 @@ async def process_identification_message(
     agent = create_identification_agent(
         ctx.model, server, ctx.recent_transcript, ctx.current_datetime
     )
-    log.info("IDENTIFICATION: opening EHR MCP session (unscoped)...")
     async with server:
-        return await run_agent_streaming(
-            agent,
-            message,
-        deps=None,
-        message_history=message_history,
-        ctx=ctx,
-        agent_label="Identification",
-        model_settings_override=ctx.fast_model_settings,
-    )
+        return await run_agent(
+            agent, message, deps=None, message_history=message_history, ctx=ctx
+        )

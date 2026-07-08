@@ -1,6 +1,6 @@
 """LLM call timeout + retry helpers.
 
-Used by `streaming.run_agent_streaming` so every agent shares the same policy.
+Used by `agent_common.run_agent` so every agent shares the same policy.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ Retryable: TypeAlias = (
 )
 
 # Substrings that mark a transient provider failure when the error arrives as a
-# plain ``ModelAPIError`` (no HTTP status code). The Anthropic streaming path maps
+# plain ``ModelAPIError`` (no HTTP status code). Some provider paths map
 # 'overloaded_error' / 5xx to ``ModelAPIError`` instead of ``ModelHTTPError``, so a
 # status-code-only check would miss them and (wrongly) escalate to a human.
 _TRANSIENT_API_MARKERS = (

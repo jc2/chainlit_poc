@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Iterator
 
+import logfire
 import pytest
 from dotenv import load_dotenv
 
@@ -22,11 +23,15 @@ APP_TARGET = "src/ui/app.py"
 
 sys.path.insert(0, str(REPO_ROOT))
 
+# Tests never export traces: keep Logfire local and silent in the pytest process
+# (the e2e Chainlit subprocess configures its own Logfire via the app).
+logfire.configure(send_to_logfire=False, console=False)
+
 # Tests bill against LITELLM_TEST_API_KEY (when set) so their spend is tracked
 # separately from app usage. Load .env and swap the key here, in the ROOT conftest:
 # pytest imports it before any test module (and any `src` import), and
-# `src/agent/llm.py` builds its LiteLLM provider from LITELLM_API_KEY at import
-# time. The e2e Chainlit subprocess inherits the swap via os.environ.copy().
+# `src.config.get_settings` caches LITELLM_API_KEY on first use. The e2e Chainlit
+# subprocess inherits the swap via os.environ.copy().
 load_dotenv()
 _TEST_LLM_KEY = os.getenv("LITELLM_TEST_API_KEY", "").strip()
 if _TEST_LLM_KEY:

@@ -5,10 +5,11 @@ A proof of concept for a **health-clinic customer-service channel** built with
 The patient talks freely (no login); agents identify them against an EHR, triage
 intent, and route to specialists that call **real MCP tools** on EHREngine.
 
-The UI consumes a framework-agnostic `AgentEvent` stream — it never imports
-Pydantic AI. Swap Chainlit for SSE/React and the agent side stays the same.
+The UI is deliberately minimal: one message in, one reply out (plus milestone
+cards). All debugging — reasoning, tool calls, token usage, latency — lives in
+**[Logfire](https://logfire.pydantic.dev)**, not in the chat.
 
-> Stack: Chainlit · Pydantic AI · LiteLLM proxy (Headroom) · EHREngine MCP · Python 3.13 (uv) · Docker · Make · Playwright
+> Stack: Chainlit · Pydantic AI · Logfire · LiteLLM proxy (Headroom) · EHREngine MCP · Python 3.13 (uv) · Docker · Make · Playwright
 
 ---
 
@@ -19,14 +20,12 @@ Pydantic AI. Swap Chainlit for SSE/React and the agent side stays the same.
 | Patient identification | Front-desk agent collects demographics → `identify_patient` via EHR MCP |
 | Intent routing | Triage agent classifies into scheduling, refill, billing, same-day sick |
 | Specialist flows | Each intent has a dedicated agent with scoped MCP tools |
-| Visible reasoning | Extended thinking streamed into collapsible steps |
-| Tool transparency | MCP calls shown as Chainlit tool steps |
-| Milestone cards | React cards for patient verified, appointment booked, refill approved, cost estimate |
-| Session usage | Cumulative token/cost sidebar (`SessionUsageCard`) |
+| Milestone cards | React cards for patient verified, appointment booked, refill approved, cost estimate, escalation |
+| Observability | Every turn is a Logfire trace: agent runs, MCP tool calls, tokens |
 | Voice input | Browser Web Speech API (`public/voice.js`) |
 
-There is **no login**, **no chat persistence**, and **no model picker** — the
-model is fixed via `LLM_MODEL` in `.env`.
+There is **no login**, **no chat persistence**, **no settings panel** and **no
+model picker** — the model and temperature are fixed via `.env`.
 
 ---
 
@@ -34,56 +33,47 @@ model is fixed via `LLM_MODEL` in `.env`.
 
 ```
 src/
-├── core/                   # AgentEvent contract (producer ↔ consumer seam)
-├── agent/
-│   ├── runner.py           #   AgentRunner ABC
-│   ├── orchestrator_runner.py  #   production adapter: orchestration → events
-│   ├── llm.py              #   LiteLLM proxy model + settings (shared by all agents)
-│   └── pricing.py          #   token cost estimation
+├── config.py               # env settings (LLM, MCP, retries, Logfire token)
+├── observability.py        # Logfire setup: the app's only debugging surface
 ├── orchestration/          # Multi-agent core (deterministic router + LLM agents)
 │   ├── orchestrator.py     #   run_turn(): identification → triage → specialist
 │   ├── identification_agent.py
 │   ├── triage_agent.py
 │   ├── specialists.py
-│   ├── agent_common.py     #   prompt policies + validators shared by all agents
+│   ├── agent_common.py     #   TurnContext + run_agent + prompts/policies shared by all agents
+│   ├── contracts.py        #   structured output DTOs (A2A pattern) + milestone cards
 │   ├── tool_results.py     #   typed parsing of MCP tool-result payloads
-│   ├── streaming.py        #   Pydantic AI graph → AgentEvent
-│   ├── contracts.py        #   structured output DTOs (A2A pattern)
-│   ├── mcp.py              #   EHREngine MCPToolset + X-Patient-Id header
-│   └── context_assembler.py
-├── ui/
-│   ├── app.py              #   Chainlit entrypoint
-│   └── renderer.py         #   AgentEvent → Chainlit UI
-└── config.py
+│   ├── resilience.py       #   retry/timeout classification
+│   ├── llm.py              #   LiteLLM proxy model (shared by all agents)
+│   └── mcp.py              #   EHREngine MCPToolset + X-Patient-Id header
+└── ui/
+    └── app.py              #   Chainlit entrypoint (renders reply + cards)
 ```
 
 ```mermaid
 flowchart TB
     subgraph UI
         APP[app.py]
-        REN[renderer.py]
-    end
-
-    subgraph Agent
-        OR[OrchestratorRunner]
     end
 
     subgraph Orch["orchestration/"]
         RT[orchestrator.py]
         AGENTS[identification · triage · specialists]
-        ST[streaming.py]
     end
 
     subgraph External
         CL[Chainlit]
         EHR[(EHREngine MCP)]
         LLM[LiteLLM proxy]
+        LF[(Logfire)]
     end
 
-    CL --> APP --> OR --> RT --> AGENTS --> ST
-    ST --> EHR
-    ST --> LLM
-    ST --> REN --> CL
+    CL --> APP -->|run_turn| RT --> AGENTS
+    AGENTS --> EHR
+    AGENTS --> LLM
+    RT -->|reply + cards| APP --> CL
+    RT -.traces.-> LF
+    AGENTS -.traces.-> LF
 ```
 
 ### Key agentic patterns
@@ -101,6 +91,28 @@ flowchart TB
    cheap cross-agent memory.
 5. **Zero-trust patient id** — `X-Patient-Id` is set on the MCP HTTP header, not
    passed as an LLM argument.
+6. **Honest milestones** — output validators only admit a terminal DTO after the
+   real MCP tool succeeded (e.g. `AppointmentBooked` requires a successful
+   `schedule_appointment`), so a card is proof of an EHR side effect.
+
+---
+
+## Observability (Logfire)
+
+The old in-chat debugging (reasoning steps, tool steps, token/cost sidebar) was
+replaced by Logfire. `src/observability.py` configures it and instruments both
+Pydantic AI and MCP, so each conversation turn appears as one trace:
+
+```
+turn (patient_id, intent)
+├── agent run: Identification / Triage / Specialist
+│   ├── chat <model>            # prompts, structured outputs, token usage
+│   └── running tool: <tool>    # MCP calls with args + results
+└── routing decisions (handoffs, escalations, pending gate)
+```
+
+A default project token ships in `src/config.py` (POC); override it with
+`LOGFIRE_TOKEN` in `.env`.
 
 ---
 
@@ -147,9 +159,6 @@ same-day sick visits.
 | Same-day sick | `I've had a fever since yesterday and need to be seen today.` |
 | Spanish | `Quiero agendar una cita con el cardiólogo.` |
 
-Tweak **reasoning effort**, **temperature** and **debug mode** from the ⚙️
-settings panel (top-right).
-
 ---
 
 ## EHREngine MCP
@@ -170,10 +179,10 @@ React cards in `public/elements/`:
 | Element | When shown |
 | --- | --- |
 | `PatientCard` | Patient identified |
-| `AppointmentCard` | Appointment booked |
-| `RefillCard` | Refill approved |
+| `AppointmentCardV2` | Appointment booked |
+| `RefillCardV2` | Refill approved / pending review |
 | `CostCard` | Cost estimated |
-| `SessionUsageCard` | Sidebar — cumulative session usage |
+| `EscalationCard` | Case escalated to a human (or pending gate) |
 
 ---
 
@@ -208,7 +217,7 @@ STT. Best in Chromium browsers.
 
 | Suite | What it covers |
 | --- | --- |
-| `tests/unit/` | Event contract, orchestrator routing (mocked), contracts, pricing, UI helpers |
+| `tests/unit/` | Orchestrator routing (mocked agents), contracts, escalations, tool-result parsing |
 | `tests/integration/test_ehr_flow.py` | Live agents + EHREngine MCP |
 | `tests/integration/test_ui_e2e.py` | Playwright: full UI flows per feature |
 
@@ -225,11 +234,8 @@ make test-view         # headed browser, slow-mo
 
 - Each turn calls the **LiteLLM proxy** (model `anthropic/haiku-4.5` by default) and may call **real EHR tools** —
   both cost money (tokens + your infra).
-- Token cost in the UI is **estimated** from `src/agent/pricing.py`.
 - Chat history lives in the Chainlit **in-memory session** only; closing the
   browser tab loses orchestration state.
-- Extended thinking forces `temperature=1` on Anthropic; the adapter handles
-  this automatically when reasoning is enabled.
 - LLM calls retry on timeout / 429 / 5xx (`LLM_MAX_RETRIES`, `LLM_RUN_TIMEOUT_S`
-  in `.env`). Tune if specialists with extended thinking need more wall clock.
+  in `.env`).
 - `README` and `Makefile` assume EHREngine is started outside this repo.

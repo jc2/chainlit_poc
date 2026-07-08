@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import src.orchestration.orchestrator as orch
+from src.orchestration.agent_common import TurnContext
 from src.orchestration.contracts import BillingInfo
-from src.orchestration.orchestrator import TurnInput, run_turn
-from src.orchestration.streaming import TurnContext
+from src.orchestration.orchestrator import SessionState, run_turn
 from src.orchestration.triage_agent import looks_like_billing_question
-
-
-def _ctx() -> TurnContext:
-    return TurnContext(model=None, model_settings=None, event_sink=None)
 
 
 def _fake_billing(result):
@@ -57,9 +53,9 @@ async def test_billing_fast_path_skips_triage(monkeypatch):
         ),
     )
 
-    out = await run_turn(
-        TurnInput(message="que tan costoso seria esta cita?", patient_id="PAT-005"),
-        _ctx(),
-    )
-    assert "75" in out.response_text
-    assert out.active_intent is None  # terminal billing flow releases lock
+    state = SessionState(patient_id="PAT-005")
+    result = await run_turn("que tan costoso seria esta cita?", state, TurnContext())
+
+    assert "75" in result.reply
+    assert state.active_intent is None  # terminal billing flow releases lock
+    assert [c.kind for c in result.cards] == ["cost"]

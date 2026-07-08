@@ -13,18 +13,18 @@ from typing import Any, List, Union
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 
+from src.orchestration.agent_common import (
+    PatientProfile,
+    TurnContext,
+    build_datetime_block,
+    build_transcript_block,
+    run_agent,
+)
 from src.orchestration.contracts import (
     NeedMoreInfo,
     NeedsHumanEscalation,
     TriageIntent,
     output_kind_hint,
-)
-from src.orchestration.models import PatientProfile
-from src.orchestration.streaming import (
-    TurnContext,
-    build_datetime_block,
-    build_transcript_block,
-    run_agent_streaming,
 )
 
 
@@ -131,17 +131,9 @@ def create_triage_agent(model: Any) -> Agent[PatientProfile, TriageOutput]:
     @agent.system_prompt
     def build_system_prompt(ctx) -> str:  # ctx: RunContext[PatientProfile]
         profile: PatientProfile = ctx.deps
-        who = profile.name or "a patient"
         prompt = (
             "You are an AI Inbound Router and Clinical Triage agent for a healthcare "
-            f"clinic. You are speaking with {who} (patient id: {profile.patient_identifier}).\n"
-        )
-        if profile.insurance_type and profile.insurance_type.value != "NONE":
-            prompt += f"They have a {profile.insurance_type.value} plan. "
-        if profile.active_referrals:
-            refs = ", ".join(f"{r.specialty.value} ({r.status.value})" for r in profile.active_referrals)
-            prompt += f"They have active referrals for: {refs}. "
-        prompt += (
+            f"clinic. You are speaking with a patient (patient id: {profile.patient_identifier}).\n"
             f"\n{output_kind_hint(TriageOutput)}\n"
             "ALWAYS write any patient-facing text in the SAME language the patient "
             "is using.\n"
@@ -196,14 +188,8 @@ async def process_triage_message(
     ctx: TurnContext,
     profile: PatientProfile,
 ) -> tuple[TriageOutput, List[Any]]:
-    """Pure interface for the Triage Agent. UI-agnostic; streams via ``ctx``."""
+    """Pure interface for the Triage Agent."""
     agent = create_triage_agent(ctx.model)
-    return await run_agent_streaming(
-        agent,
-        message,
-        deps=profile,
-        message_history=message_history,
-        ctx=ctx,
-        agent_label="Triage",
-        model_settings_override=ctx.fast_model_settings,
+    return await run_agent(
+        agent, message, deps=profile, message_history=message_history, ctx=ctx
     )

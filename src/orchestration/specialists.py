@@ -6,8 +6,8 @@ the model can't call tools it wasn't given (and shouldn't need).
 
 Every `process_*` follows the canonical shape: build a per-turn EHR toolset
 (scoped to the patient via the X-Patient-Id header), build a fresh agent bound to
-it, open the MCP session with `async with server`, run it streaming, and return
-the typed output plus the updated history.
+it, open the MCP session with `async with server`, run it, and return the typed
+output plus the updated history.
 
 No RPM specialist (we have no Remote Patient Monitoring MCP). No local idempotency
 tool either: the EHR server already deduplicates (a taken slot is rejected by
@@ -25,7 +25,12 @@ from pydantic_ai.mcp import MCPToolset
 from src.orchestration.agent_common import (
     ESCALATION_INSTRUCTION,
     TOPIC_CHANGE_INSTRUCTION,
+    PatientProfile,
+    TurnContext,
+    build_datetime_block,
+    build_transcript_block,
     require_real_escalation,
+    run_agent,
 )
 from src.orchestration.contracts import (
     CONTRACT_REGISTRY,
@@ -38,22 +43,12 @@ from src.orchestration.contracts import (
     TriageIntent,
     output_kind_hint,
 )
-from src.logging_setup import get_logger
 from src.orchestration.mcp import build_ehr_toolset
-from src.orchestration.models import PatientProfile
-from src.orchestration.streaming import (
-    TurnContext,
-    build_datetime_block,
-    build_transcript_block,
-    run_agent_streaming,
-)
 from src.orchestration.tool_results import tool_returned_success, tool_was_called
-
-log = get_logger(__name__)
 
 
 def _today_iso(profile: PatientProfile) -> str:
-    """The turn's ISO date from the shared clock the runner injected, so prompts
+    """The turn's ISO date from the shared clock the context injected, so prompts
     never mix the server's date.today() with the patient-local current_datetime.
     Falls back to the server date when no clock was provided (unit tests)."""
     return profile.current_date or date.today().isoformat()
@@ -206,15 +201,9 @@ async def process_scheduling_message(
 ) -> tuple[SchedulingOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
     agent = create_scheduling_agent(ctx.model, server)
-    log.info("SCHEDULING: opening EHR MCP session (patient=%s)...", patient_id)
     async with server:
-        return await run_agent_streaming(
-            agent,
-            message,
-            deps=profile,
-            message_history=message_history,
-            ctx=ctx,
-            agent_label="Scheduling",
+        return await run_agent(
+            agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
 
 
@@ -290,15 +279,9 @@ async def process_refill_message(
 ) -> tuple[RefillOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
     agent = create_refill_agent(ctx.model, server)
-    log.info("REFILL: opening EHR MCP session (patient=%s)...", patient_id)
     async with server:
-        return await run_agent_streaming(
-            agent,
-            message,
-            deps=profile,
-            message_history=message_history,
-            ctx=ctx,
-            agent_label="Refill",
+        return await run_agent(
+            agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
 
 
@@ -357,15 +340,9 @@ async def process_billing_message(
 ) -> tuple[BillingOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
     agent = create_billing_agent(ctx.model, server)
-    log.info("BILLING: opening EHR MCP session (patient=%s)...", patient_id)
     async with server:
-        return await run_agent_streaming(
-            agent,
-            message,
-            deps=profile,
-            message_history=message_history,
-            ctx=ctx,
-            agent_label="Billing",
+        return await run_agent(
+            agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
 
 
@@ -447,13 +424,7 @@ async def process_clinical_triage_message(
 ) -> tuple[ClinicalTriageOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
     agent = create_clinical_triage_agent(ctx.model, server)
-    log.info("SAME_DAY_SICK: opening EHR MCP session (patient=%s)...", patient_id)
     async with server:
-        return await run_agent_streaming(
-            agent,
-            message,
-            deps=profile,
-            message_history=message_history,
-            ctx=ctx,
-            agent_label="Same-day sick",
+        return await run_agent(
+            agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
