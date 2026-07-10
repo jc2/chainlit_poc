@@ -3,13 +3,21 @@
 A proof of concept for a **health-clinic customer-service channel** built with
 [Chainlit](https://docs.chainlit.io) and a **multi-agent orchestration** layer.
 The patient talks freely (no login); agents identify them against an EHR, triage
-intent, and route to specialists that call **real MCP tools** on EHREngine.
+intent, and route to specialists that call **real MCP tools** on two servers:
+**EHREngine** for everything resolvable ONLINE during the session, and
+**CollaborationWorkflow** for everything else — requests are delegated as
+OFFLINE workflow instances (refill reviews, human escalations) that staff/bots
+resolve later.
 
 The UI is deliberately minimal: one message in, one reply out (plus milestone
 cards). All debugging — reasoning, tool calls, token usage, latency — lives in
 **[Logfire](https://logfire.pydantic.dev)**, not in the chat.
 
-> Stack: Chainlit · Pydantic AI · Logfire · LiteLLM proxy (Headroom) · EHREngine MCP · Python 3.13 (uv) · Docker · Make · Playwright
+> **Learning this codebase?** Start with the guided tour:
+> [docs/walkthrough.md](docs/walkthrough.md) — life of a turn, delegation,
+> handoff guarantees, identity channels, the two MCPs, and a reading order.
+
+> Stack: Chainlit · Pydantic AI · Logfire · LiteLLM proxy (Headroom) · EHREngine MCP · CollaborationWorkflow MCP · Python 3.13 (uv) · Docker · Make · Playwright
 
 ---
 
@@ -18,9 +26,10 @@ cards). All debugging — reasoning, tool calls, token usage, latency — lives 
 | Capability | How |
 | --- | --- |
 | Patient identification | Front-desk agent collects demographics → `identify_patient` via EHR MCP |
-| Intent routing | Triage agent classifies into scheduling, refill, billing, same-day sick |
+| Intent routing | Triage agent classifies into scheduling, refill, billing, same-day sick, other task |
 | Specialist flows | Each intent has a dedicated agent with scoped MCP tools |
-| Milestone cards | React cards for patient verified, appointment booked, refill approved, cost estimate, escalation |
+| Offline delegation | What EHREngine can't do in-session becomes a CollaborationWorkflow instance (`start_workflow`): refill reviews, human escalations, back-office tasks |
+| Milestone cards | React cards for patient verified, appointment booked, refill status, cost estimate, escalation, workflow started |
 | Observability | Every turn is a Logfire trace: agent runs, MCP tool calls, tokens |
 | Voice input | Browser Web Speech API (`public/voice.js`) |
 
@@ -60,13 +69,15 @@ flowchart TB
 
     subgraph External
         CL[Chainlit]
-        EHR[(EHREngine MCP)]
+        EHR[(EHREngine MCP<br/>online tools)]
+        WF[(CollaborationWorkflow MCP<br/>offline workflows)]
         LLM[LiteLLM proxy]
         LF[(Logfire)]
     end
 
     CL --> APP -->|run_turn| RT --> AGENTS
     AGENTS --> EHR
+    AGENTS --> WF
     AGENTS --> LLM
     RT -->|reply + cards| APP --> CL
     RT -.traces.-> LF
@@ -86,11 +97,24 @@ flowchart TB
 4. **Context isolation** — identification, triage and specialist each keep a
    separate Pydantic AI message history; a plain-text `transcript` provides
    cheap cross-agent memory.
-5. **Zero-trust patient id** — `X-Patient-Id` is set on the MCP HTTP header, not
-   passed as an LLM argument.
+5. **Zero-trust identities** — the EHR patient id travels in the `X-Patient-Id`
+   HTTP header and the CollaborationWorkflow `username` (`agent-health-tech`) is
+   injected into every tool call by a deterministic hook; neither is an LLM
+   argument the model could spoof.
 6. **Honest milestones** — output validators only admit a terminal DTO after the
    real MCP tool succeeded (e.g. `AppointmentBooked` requires a successful
-   `schedule_appointment`), so a card is proof of an EHR side effect.
+   `schedule_appointment`; `WorkflowStarted` requires a successful
+   `start_workflow`), so a card is proof of a real side effect.
+7. **Online first, offline fallback** — specialists resolve everything they can
+   with EHREngine tools; what they can't gets delegated by discovering a
+   matching CollaborationWorkflow template (`list_workflows`), collecting its
+   required inputs, and starting an instance. Both MCPs' tool catalogs are
+   fetched once at startup and cached (drift vs. `MCP_TOOLS` is logged).
+8. **Model tiers** — each agent role maps to a capability/cost tier
+   (`AGENT_MODEL_TIERS` in `agent_common.py`): tier 1 for the tool-less
+   classifier, tier 2 for tool-calling agents, tier 3 for the safety-critical
+   clinical screen. Which model backs each tier is `.env`
+   (`LLM_MODEL_TIER1..3`, all defaulting to `LLM_MODEL`).
 
 ---
 
@@ -101,12 +125,16 @@ replaced by Logfire. `src/observability.py` configures it and instruments both
 Pydantic AI and MCP, so each conversation turn appears as one trace:
 
 ```
-turn (patient_id, intent)
+turn (patient_id, intent, session_id)
 ├── agent run: Identification / Triage / Specialist
 │   ├── chat <model>            # prompts, structured outputs, token usage
 │   └── running tool: <tool>    # MCP calls with args + results
 └── routing decisions (handoffs, escalations, pending gate)
 ```
+
+Every span of a conversation also carries a `session_id` attribute (the
+Chainlit chat session, propagated via Logfire baggage), so a whole session can
+be grouped or filtered in the Logfire explorer.
 
 A default project token ships in `src/config.py` (POC); override it with
 `LOGFIRE_TOKEN` in `.env`.
@@ -118,7 +146,8 @@ A default project token ships in `src/config.py` (POC); override it with
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`)
 - Python 3.13 (`uv python install 3.13`)
 - **LiteLLM API key** — token accepted by the Headroom proxy (`LITELLM_API_KEY` in `.env`)
-- **EHREngine MCP** running locally (default `http://127.0.0.1:8010/mcp`)
+- **EHREngine MCP** running locally (default `http://localhost:8010/mcp/public`)
+- **CollaborationWorkflow MCP** running locally (default `http://localhost:8020/mcp/workflow-creator`)
 - `make`
 
 ---
@@ -158,14 +187,24 @@ same-day sick visits.
 
 ---
 
-## EHREngine MCP
+## The two MCPs
 
-Specialists call EHREngine over Streamable HTTP. The orchestrator injects the
-verified patient id as `X-Patient-Id` on every MCP request — the model cannot
-spoof it.
+**EHREngine (online)** — specialists call it over Streamable HTTP for everything
+resolvable in-session: identification, insurance checks, availability, booking,
+prescriptions, refill status, cost estimates, the pending-escalation gate. The
+orchestrator injects the verified patient id as `X-Patient-Id` on every request
+— the model cannot spoof it.
 
-Start EHREngine separately (see its own repo/docs). Integration tests and the
-live e2e UI tests auto-skip if the MCP port is unreachable.
+**CollaborationWorkflow (offline)** — a workflow service where templates are
+defined (e.g. `medication-refill-review`, `human-escalation-triage`), each
+declaring the typed inputs needed to start it. When a request can't be completed
+with EHR tools, the agent discovers a matching template via `list_workflows`,
+gathers the required inputs (asking the patient only for what's missing) and
+calls `start_workflow`. Every call runs as the registered WorkflowUser
+`agent-health-tech` (`COLLAB_MCP_USERNAME`), injected deterministically.
+
+Start both servers separately (see their own repos/docs). Integration tests and
+the live e2e UI tests auto-skip if either MCP port is unreachable.
 
 ---
 
@@ -177,9 +216,10 @@ React cards in `public/elements/`:
 | --- | --- |
 | `PatientCard` | Patient identified |
 | `AppointmentCardV2` | Appointment booked |
-| `RefillCardV2` | Refill approved / pending review |
+| `RefillCardV2` | Refill status (approved / pending review) |
 | `CostCard` | Cost estimated |
 | `EscalationCard` | Case escalated to a human (or pending gate) |
+| `WorkflowCard` | Request delegated to an offline workflow instance |
 
 ---
 
@@ -215,13 +255,13 @@ STT. Best in Chromium browsers.
 | Suite | What it covers |
 | --- | --- |
 | `tests/unit/` | Orchestrator routing (mocked agents), contracts, escalations, tool-result parsing |
-| `tests/integration/test_ehr_flow.py` | Live agents + EHREngine MCP |
+| `tests/integration/test_ehr_flow.py` | Live agents + EHREngine and CollaborationWorkflow MCPs |
 | `tests/integration/test_ui_e2e.py` | Playwright: full UI flows per feature |
 
 ```bash
 make test-install      # one-time: Chromium for Playwright
 make test-unit         # fast, free
-make test-integration  # needs LITELLM_API_KEY + EHREngine MCP
+make test-integration  # needs LITELLM_API_KEY + both MCPs
 make test-view         # headed browser, slow-mo
 ```
 
@@ -229,10 +269,14 @@ make test-view         # headed browser, slow-mo
 
 ## Notes & limitations
 
-- Each turn calls the **LiteLLM proxy** (model `anthropic/haiku-4.5` by default) and may call **real EHR tools** —
-  both cost money (tokens + your infra).
+- Each turn calls the **LiteLLM proxy** (model `anthropic/haiku-4.5` by default) and may call **real MCP tools**
+  (EHR side effects, workflow instances) — both cost money (tokens + your infra).
 - Chat history lives in the Chainlit **in-memory session** only; closing the
   browser tab loses orchestration state.
 - LLM calls retry on timeout / 429 / 5xx (`LLM_MAX_RETRIES`, `LLM_RUN_TIMEOUT_S`
   in `.env`).
-- `README` and `Makefile` assume EHREngine is started outside this repo.
+- The EHR pending-escalation gate only sees EHR-side cases: an escalation filed
+  as a workflow instance blocks nothing until (or unless) its offline tasks
+  create a case in the EHR.
+- `README` and `Makefile` assume EHREngine and CollaborationWorkflow are started
+  outside this repo.

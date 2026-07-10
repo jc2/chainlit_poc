@@ -10,6 +10,10 @@ This is a customer-service channel for a health clinic:
   `.env` (`LLM_MODEL`, `LLM_TEMPERATURE`).
 - One turn = one user message in, one assistant message out (plus milestone
   cards). All debugging/observability lives in Logfire, not in the UI.
+
+Everything agentic lives in src/orchestration — this file should stay boring.
+docs/walkthrough.md §2.1 explains the little this layer does do (session state,
+rolling transcript, the shared per-turn clock, and Logfire session grouping).
 """
 
 from __future__ import annotations
@@ -23,10 +27,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 import chainlit as cl  # noqa: E402
+import logfire  # noqa: E402
 from chainlit.config import FILES_DIRECTORY  # noqa: E402
 
 from src.observability import setup_observability  # noqa: E402
 from src.orchestration import SessionState, TurnContext, run_turn  # noqa: E402
+from src.orchestration.agent_common import load_tool_catalog  # noqa: E402
 
 setup_observability()
 
@@ -37,6 +43,7 @@ _MILESTONE_ELEMENTS = {
     "refill": "RefillCardV2",
     "cost": "CostCard",
     "escalation": "EscalationCard",
+    "workflow": "WorkflowCard",
 }
 
 # How many recent transcript lines the agents get as cross-turn memory.
@@ -68,15 +75,30 @@ def ensure_files_dir() -> None:
         pass
 
 
+def _session_id() -> str:
+    """The Chainlit chat-session id (one per browser conversation). It is
+    attached to every Logfire span of the conversation, so all its turns group
+    under one `session_id` attribute in the Logfire UI."""
+    try:
+        return str(cl.context.session.id)
+    except Exception:  # noqa: BLE001 - never break a turn over telemetry
+        return ""
+
+
 @cl.on_chat_start
 async def on_chat_start() -> None:
     ensure_files_dir()
+    # Load-and-cache both MCPs' tool catalogs once per process (idempotent):
+    # prompts advertise only tools that really exist, and registry drift is
+    # surfaced in Logfire at startup instead of mid-conversation.
+    await load_tool_catalog()
     # Per-conversation agentic state: patient identity, Sticky-Routing lock and
     # the three isolated LLM histories. Mutated in place by run_turn.
     cl.user_session.set("state", SessionState())
     # Rolling plain-text conversation ("role: text" lines), injected into every
     # agent's prompt as cross-agent memory. No DB persistence.
     cl.user_session.set("transcript", [])
+    logfire.info("chat session started", session_id=_session_id())
     await cl.Message(content=GREETING).send()
 
 
@@ -85,10 +107,18 @@ async def on_message(message: cl.Message) -> None:
     ensure_files_dir()
     state: SessionState = cl.user_session.get("state") or SessionState()
     transcript: list[str] = cl.user_session.get("transcript") or []
+    session_id = _session_id()
 
-    ctx = TurnContext.for_turn("\n".join(transcript[-_TRANSCRIPT_LIMIT:]))
+    ctx = TurnContext.for_turn(
+        "\n".join(transcript[-_TRANSCRIPT_LIMIT:]), session_id=session_id
+    )
     try:
-        result = await run_turn(message.content, state, ctx)
+        # set_baggage propagates session_id as an attribute onto EVERY span
+        # opened inside (agent runs, MCP tool calls, HTTP requests), so a whole
+        # conversation can be grouped/filtered by session_id in Logfire —
+        # not just the top-level `turn` span.
+        with logfire.set_baggage(session_id=session_id):
+            result = await run_turn(message.content, state, ctx)
     except Exception as exc:  # noqa: BLE001 - even the escalation fallback failed
         await cl.Message(content=f"An error occurred: `{exc}`").send()
         return

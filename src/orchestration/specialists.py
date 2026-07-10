@@ -1,17 +1,29 @@
 """Specialist Agents for Triage Routing.
 
-Each specialist = one Pydantic AI Agent + scoped MCP toolset + structured output
+Each specialist = one Pydantic AI Agent + scoped MCP toolsets + structured output
 Union. **Least privilege**: prompt lists only the tools from MCP_TOOLS;
 the model can't call tools it wasn't given (and shouldn't need).
 
-Every `process_*` follows the canonical shape: build a per-turn EHR toolset
-(scoped to the patient via the X-Patient-Id header), build a fresh agent bound to
-it, open the MCP session with `async with server`, run it, and return the typed
-output plus the updated history.
+Two MCPs back every specialist:
+- EHREngine (online): resolves things IN-SESSION (identify, verify, book, list,
+  estimate, status checks). Patient-scoped via the X-Patient-Id header.
+- CollaborationWorkflow (offline): whatever EHREngine cannot do is delegated as
+  a workflow instance (refill reviews, human escalations, future back-office
+  tasks) that staff/bots resolve later. Acts as the trusted 'agent-health-tech'
+  WorkflowUser (injected deterministically).
+
+Every `process_*` follows the canonical shape: build the per-turn toolsets,
+build a fresh agent bound to them, open the MCP sessions with `async with`,
+run it, and return the typed output plus the updated history.
 
 No RPM specialist (we have no Remote Patient Monitoring MCP). No local idempotency
-tool either: the EHR server already deduplicates (a taken slot is rejected by
-`schedule_appointment`, and `request_medication_refill` has a native 24h window).
+tool either: the EHR server rejects a taken slot in `schedule_appointment`, and
+the refill-review workflow deduplicates via its own `gate_duplicate`.
+
+Learning tip: all five specialists share ONE canonical shape (factory that
+builds prompt + toolsets + validators, and a `process_*` runner). Read the
+scheduling agent first, then diff the others against it — what changes is only
+the role prompt, the output union and the validators. See docs/walkthrough.md.
 """
 
 from __future__ import annotations
@@ -25,22 +37,28 @@ from pydantic_ai.mcp import MCPToolset
 from src.orchestration.agent_common import (
     ESCALATION_INSTRUCTION,
     TOPIC_CHANGE_INSTRUCTION,
+    WORKFLOW_DELEGATION_INSTRUCTION,
     PatientProfile,
     TurnContext,
+    available_tool_names,
+    build_collab_toolset,
     build_datetime_block,
     build_ehr_toolset,
     build_transcript_block,
     require_real_escalation,
+    require_real_workflow_start,
     run_agent,
     tool_returned_success,
     tool_was_called,
 )
 from src.orchestration.contracts import (
     MCP_TOOLS,
+    REFILL_WORKFLOW,
     AppointmentBooked,
     BillingInfo,
     BillingOutput,
     ClinicalTriageOutput,
+    CollaborationOutput,
     RefillOutput,
     SchedulingOutput,
     TriageIntent,
@@ -56,11 +74,15 @@ def _today_iso(profile: PatientProfile) -> str:
 
 
 def _tools_line(intent: TriageIntent) -> str:
-    """The exact EHR MCP tools this agent is expected to use (from MCP_TOOLS),
-    injected into the prompt so the agent knows its available toolbox."""
+    """The exact MCP tools this agent is expected to use (from MCP_TOOLS),
+    injected into the prompt so the agent knows its available toolbox. When the
+    startup tool catalog is loaded, tools that no live MCP actually exposes are
+    dropped so the agent is never told to call something that does not exist."""
+    live = available_tool_names()
+    tools = [t for t in MCP_TOOLS[intent] if not live or t in live]
     return (
-        "Your available EHR MCP tools (call them; do not invent data): "
-        + ", ".join(MCP_TOOLS[intent])
+        "Your available MCP tools (call them; do not invent data): "
+        + ", ".join(tools)
         + "."
     )
 
@@ -112,12 +134,14 @@ def _require_real_booking(ctx: RunContext[PatientProfile], output):
 # -------------------------------------------------------------------------
 # Scheduling Agent
 # -------------------------------------------------------------------------
-def create_scheduling_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile, SchedulingOutput]:
+def create_scheduling_agent(
+    model: Any, toolsets: List[MCPToolset]
+) -> Agent[PatientProfile, SchedulingOutput]:
     agent: Agent[PatientProfile, SchedulingOutput] = Agent(
         model,
         deps_type=PatientProfile,
         output_type=SchedulingOutput,  # type: ignore[arg-type]
-        toolsets=[server],
+        toolsets=toolsets,
     )
 
     @agent.system_prompt
@@ -182,12 +206,17 @@ def create_scheduling_agent(model: Any, server: MCPToolset) -> Agent[PatientProf
             "return SlotsOffered; if "
             "you need info, NeedMoreInfo; if booking failed, SchedulingFailed. Only use "
             "scheduling/insurance tools; never call refill tools.\n"
+            "Requests the EHR tools cannot do (e.g. CANCEL or RESCHEDULE an "
+            "existing appointment) are candidates for an offline workflow — see "
+            "OFFLINE WORKFLOWS below.\n"
+            f"{WORKFLOW_DELEGATION_INSTRUCTION}\n"
             f"{TOPIC_CHANGE_INSTRUCTION}\n"
             f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
     agent.output_validator(_require_real_booking)
+    agent.output_validator(require_real_workflow_start)
     agent.output_validator(require_real_escalation)
     return agent
 
@@ -200,8 +229,9 @@ async def process_scheduling_message(
     profile: PatientProfile,
 ) -> tuple[SchedulingOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_scheduling_agent(ctx.llm, server)
-    async with server:
+    collab = build_collab_toolset()
+    agent = create_scheduling_agent(ctx.model_for("scheduling"), [server, collab])
+    async with server, collab:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
@@ -209,13 +239,20 @@ async def process_scheduling_message(
 
 # -------------------------------------------------------------------------
 # Refill Agent
+#
+# The EHR no longer takes refill requests in-session: a NEW refill is delegated
+# to the offline 'medication-refill-review' workflow (pharmacist / provider /
+# PDMP review happen there). Status checks stay on the EHR (check_refill_status)
+# because the workflow dispenses through the EHR when it completes.
 # -------------------------------------------------------------------------
-def create_refill_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile, RefillOutput]:
+def create_refill_agent(
+    model: Any, toolsets: List[MCPToolset]
+) -> Agent[PatientProfile, RefillOutput]:
     agent: Agent[PatientProfile, RefillOutput] = Agent(
         model,
         deps_type=PatientProfile,
         output_type=RefillOutput,  # type: ignore[arg-type]
-        toolsets=[server],
+        toolsets=toolsets,
     )
 
     @agent.system_prompt
@@ -227,45 +264,51 @@ def create_refill_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile,
             "ALWAYS write patient-facing text (patient_reply / clarification_question) "
             "in the SAME language the patient is using. "
             f"You are acting for patient id '{pid}'. Always pass this exact patient_id "
-            "to any tool that needs one.\n"
+            "to any EHR tool that needs one.\n"
             f"{_tools_line(TriageIntent.REFILL)}\n"
-            "REFILL WORKFLOW — two paths:\n"
-            "PATH A — New refill request:\n"
+            "REFILL — two paths:\n"
+            "PATH A — New refill request (delegated OFFLINE):\n"
             "1. list_patient_prescriptions to find the patient's prescriptions.\n"
             "2. If the patient did not specify which medication and there are several "
             "active ones, return NeedMoreInfo to ask which one.\n"
-            "3. Call request_medication_refill(patient_id, prescription_id). It is "
-            "idempotent server-side; do not retry on success.\n"
-            "4. Map the tool status EXACTLY:\n"
-            "   - APPROVED -> RefillApproved (medication, refills_remaining, "
-            "refill_request_id=public_id, view_url=detail_page_url).\n"
-            "   - NEEDS_PROVIDER_REVIEW -> RefillPendingReview (NOT "
-            "NeedsHumanEscalation). Fill medication, refill_request_id=public_id, "
-            "view_url=detail_page_url, reason, and is_controlled_substance from the "
-            "prescription. "
-            "Explain in patient_reply that the request was submitted and awaits "
-            "provider authorization. If is_controlled_substance is true, SUGGEST "
-            "the patient can ask to be connected with staff — do NOT escalate "
-            "unless they explicitly request a human.\n"
-            "   - DENIED -> RefillDenied.\n"
+            f"3. Start the '{REFILL_WORKFLOW}' workflow: call list_workflows to get "
+            "its current version and inputs schema, then call start_workflow with "
+            "ALL THREE required fields nested inside the single 'inputs' dict. "
+            "Complete example of a correct call: start_workflow(username="
+            f"'agent-health-tech', name='{REFILL_WORKFLOW}', version=1, "
+            f"inputs={{'patient_code': '{pid}', 'prescription_id': 'RX-123', "
+            "'medication': 'Lisinopril 10mg'}}) — but use the REAL prescription_id "
+            "and medication from the list_patient_prescriptions result. NEVER pass "
+            "these fields as top-level parameters or dot-notation, and NEVER send "
+            "an empty inputs dict. Do not retry after ok=true.\n"
+            "4. After start_workflow returns ok=true, return WorkflowStarted "
+            f"(workflow_name='{REFILL_WORKFLOW}', instance_id from the result). "
+            "Explain in patient_reply that the refill request was submitted for "
+            "review (pharmacist/provider work on it offline) and give them the "
+            "instance id as their reference. Do NOT promise approval: the review "
+            "decides.\n"
             "PATH B — Status check (patient asks if a refill was approved or gives "
             "a reference code):\n"
-            "1. Call check_refill_status(patient_id, refill_id) with the public_id "
-            "(refill reference code). If unknown, check RECENT CONVERSATION or ask "
-            "via NeedMoreInfo.\n"
-            "2. Map the result EXACTLY:\n"
+            "1. For an EHR refill reference code (public_id): call "
+            "check_refill_status(patient_id, refill_id). If unknown, check RECENT "
+            "CONVERSATION or ask via NeedMoreInfo. Map the result EXACTLY:\n"
             "   - is_authorized=true / authorization_status=AUTHORIZED -> "
             "RefillApproved.\n"
             "   - authorization_status=PENDING -> RefillPendingReview. If the "
             "medication is controlled and still not authorized, patient_reply should "
             "suggest human escalation as an option (do not auto-escalate).\n"
             "   - status=DENIED -> RefillDenied.\n"
-            "Only use refill tools; never invent refill data.\n"
+            "2. For a workflow instance id (a number from a previous WorkflowStarted): "
+            "call get_workflow_status(instance_id) and summarize progress in "
+            "patient_reply via NeedMoreInfo (ask if they need anything else).\n"
+            "Only use refill/workflow tools; never invent refill data.\n"
+            f"{WORKFLOW_DELEGATION_INSTRUCTION}\n"
             f"{TOPIC_CHANGE_INSTRUCTION}\n"
             f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
+    agent.output_validator(require_real_workflow_start)
     agent.output_validator(require_real_escalation)
     return agent
 
@@ -278,8 +321,9 @@ async def process_refill_message(
     profile: PatientProfile,
 ) -> tuple[RefillOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_refill_agent(ctx.llm, server)
-    async with server:
+    collab = build_collab_toolset()
+    agent = create_refill_agent(ctx.model_for("refill"), [server, collab])
+    async with server, collab:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
@@ -288,12 +332,14 @@ async def process_refill_message(
 # -------------------------------------------------------------------------
 # Billing Agent (real cost path via estimate_visit_cost)
 # -------------------------------------------------------------------------
-def create_billing_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile, BillingOutput]:
+def create_billing_agent(
+    model: Any, toolsets: List[MCPToolset]
+) -> Agent[PatientProfile, BillingOutput]:
     agent: Agent[PatientProfile, BillingOutput] = Agent(
         model,
         deps_type=PatientProfile,
         output_type=BillingOutput,  # type: ignore[arg-type]
-        toolsets=[server],
+        toolsets=toolsets,
     )
 
     @agent.system_prompt
@@ -319,14 +365,17 @@ def create_billing_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile
             "and fill estimated_cost, currency and specialty from the estimate_visit_cost "
             "result. If the specialty is genuinely unknown (not in the conversation), return "
             "NeedMoreInfo. If the patient needs something beyond a fixed-cost estimate "
-            "(claims, disputes, payment plans), return NeedsHumanEscalation. Only use "
-            "insurance/billing tools.\n"
+            "(claims, disputes, payment plans), look for a matching offline workflow "
+            "(see OFFLINE WORKFLOWS); if none exists, follow the ESCALATION POLICY. "
+            "Only use insurance/billing/workflow tools.\n"
+            f"{WORKFLOW_DELEGATION_INSTRUCTION}\n"
             f"{TOPIC_CHANGE_INSTRUCTION}\n"
             f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
     agent.output_validator(_require_real_cost_estimate)
+    agent.output_validator(require_real_workflow_start)
     agent.output_validator(require_real_escalation)
     return agent
 
@@ -339,8 +388,9 @@ async def process_billing_message(
     profile: PatientProfile,
 ) -> tuple[BillingOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_billing_agent(ctx.llm, server)
-    async with server:
+    collab = build_collab_toolset()
+    agent = create_billing_agent(ctx.model_for("billing"), [server, collab])
+    async with server, collab:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
         )
@@ -354,12 +404,14 @@ async def process_billing_message(
 # book a genuine same-day appointment. Its output Union reuses existing DTOs, so
 # the orchestrator's A2A handler needs no new branch.
 # -------------------------------------------------------------------------
-def create_clinical_triage_agent(model: Any, server: MCPToolset) -> Agent[PatientProfile, ClinicalTriageOutput]:
+def create_clinical_triage_agent(
+    model: Any, toolsets: List[MCPToolset]
+) -> Agent[PatientProfile, ClinicalTriageOutput]:
     agent: Agent[PatientProfile, ClinicalTriageOutput] = Agent(
         model,
         deps_type=PatientProfile,
         output_type=ClinicalTriageOutput,  # type: ignore[arg-type]
-        toolsets=[server],
+        toolsets=toolsets,
     )
 
     @agent.system_prompt
@@ -405,12 +457,14 @@ def create_clinical_triage_agent(model: Any, server: MCPToolset) -> Agent[Patien
             f"{_tools_line(TriageIntent.SAME_DAY_SICK)}\n"
             "If you lack clinical info to choose STEP 1 vs STEP 2, return NeedMoreInfo "
             "with a specific question.\n"
+            f"{WORKFLOW_DELEGATION_INSTRUCTION}\n"
             f"{TOPIC_CHANGE_INSTRUCTION}\n"
             f"{ESCALATION_INSTRUCTION}",
             ctx.deps,
         )
 
     agent.output_validator(_require_real_booking)
+    agent.output_validator(require_real_workflow_start)
     agent.output_validator(require_real_escalation)
     return agent
 
@@ -423,8 +477,71 @@ async def process_clinical_triage_message(
     profile: PatientProfile,
 ) -> tuple[ClinicalTriageOutput, List[Any]]:
     server = build_ehr_toolset(patient_id)
-    agent = create_clinical_triage_agent(ctx.llm, server)
-    async with server:
+    collab = build_collab_toolset()
+    # clinical_triage is the safety-critical role -> strongest tier (TIER_3).
+    agent = create_clinical_triage_agent(ctx.model_for("clinical_triage"), [server, collab])
+    async with server, collab:
+        return await run_agent(
+            agent, message, deps=profile, message_history=message_history, ctx=ctx
+        )
+
+
+# -------------------------------------------------------------------------
+# Collaboration Agent (OTHER_TASK): the catch-all for genuine requests no
+# EHR-backed specialist covers. It ONLY has the CollaborationWorkflow toolbox:
+# it searches the available workflow templates, gathers the required inputs and
+# starts an instance — or, when nothing matches, resolves expectations with the
+# patient / escalates per the shared policy.
+# -------------------------------------------------------------------------
+def create_collaboration_agent(
+    model: Any, toolsets: List[MCPToolset]
+) -> Agent[PatientProfile, CollaborationOutput]:
+    agent: Agent[PatientProfile, CollaborationOutput] = Agent(
+        model,
+        deps_type=PatientProfile,
+        output_type=CollaborationOutput,  # type: ignore[arg-type]
+        toolsets=toolsets,
+    )
+
+    @agent.system_prompt
+    def build_collaboration_prompt(ctx) -> str:
+        pid = ctx.deps.patient_identifier
+        return _with_transcript(
+            f"{output_kind_hint(CollaborationOutput)}\n"
+            "You are the Back-Office Delegation Specialist of a healthcare clinic. "
+            "ALWAYS write patient-facing text (patient_reply / clarification_question) "
+            "in the SAME language the patient is using. "
+            f"You are acting for patient id '{pid}'; include it in any workflow "
+            "input that identifies the patient (e.g. patient_code).\n"
+            f"{_tools_line(TriageIntent.OTHER_TASK)}\n"
+            "The patient's request could not be handled by the online EHR "
+            "specialists (scheduling, refills, billing, same-day visits). Your job "
+            "is to find an OFFLINE workflow that covers it and start an instance — "
+            "follow OFFLINE WORKFLOWS below. ALWAYS call list_workflows first: "
+            "never assume which templates exist. Be honest when nothing matches: "
+            "briefly say what you CAN help with instead, and never fabricate a "
+            "capability or an instance id.\n"
+            f"{WORKFLOW_DELEGATION_INSTRUCTION}\n"
+            f"{TOPIC_CHANGE_INSTRUCTION}\n"
+            f"{ESCALATION_INSTRUCTION}",
+            ctx.deps,
+        )
+
+    agent.output_validator(require_real_workflow_start)
+    agent.output_validator(require_real_escalation)
+    return agent
+
+
+async def process_collaboration_message(
+    patient_id: str,
+    message: str,
+    message_history: List[Any],
+    ctx: TurnContext,
+    profile: PatientProfile,
+) -> tuple[CollaborationOutput, List[Any]]:
+    collab = build_collab_toolset()
+    agent = create_collaboration_agent(ctx.model_for("collaboration"), [collab])
+    async with collab:
         return await run_agent(
             agent, message, deps=profile, message_history=message_history, ctx=ctx
         )

@@ -11,7 +11,7 @@ dependencies = [
     "pytest-asyncio",
     "pytest-playwright",
     "pydantic-ai-slim[openai,mcp]>=1.107,<2",
-    "logfire>=4.37.0",
+    "logfire[httpx]>=4.37.0",
 ]
 
 # This is an application, not a library. Tell uv not to build/install the

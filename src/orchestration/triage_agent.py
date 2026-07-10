@@ -3,6 +3,10 @@
 **Classification agent**: NL → `TriageIntent` + urgency. No MCP tools — it only
 decides WHERE to route, not WHAT to do. Urgency > 3 escalates to human before any
 specialist runs (safety gate).
+
+Because it has no tools it runs on the cheap model tier (see AGENT_MODEL_TIERS),
+and because classifiers love to overstep, `_require_router_discipline` is a good
+case study of an output validator KEEPING an agent inside its role.
 """
 
 from __future__ import annotations
@@ -148,12 +152,16 @@ def create_triage_agent(model: Any) -> Agent[PatientProfile, TriageOutput]:
             "whether a refill was approved), BILLING_QUESTION (cost, "
             "price, copay, coverage, out-of-pocket — including follow-ups like "
             "'how much would this appointment cost?'), SAME_DAY_SICK (feeling sick "
-            "and wants to be seen today), or OTHER. Estimate urgency_level from 1 "
-            "to 5.\n"
+            "and wants to be seen today), OTHER_TASK (a GENUINE actionable request "
+            "that fits none of the above — e.g. updating contact details, a "
+            "complaint, paperwork, records requests; a back-office specialist will "
+            "look for an offline workflow that covers it), or OTHER. Estimate "
+            "urgency_level from 1 to 5.\n"
             "ACKNOWLEDGEMENTS & SMALL TALK (critical): if the message is just a "
             "greeting, thanks, or a closing acknowledgement with NO new actionable "
             "request (e.g. 'gracias', 'thank you', 'ok', 'perfecto', 'listo', "
-            "'de acuerdo'), classify intent=OTHER. NEVER route an acknowledgement to "
+            "'de acuerdo'), classify intent=OTHER (NOT OTHER_TASK: OTHER_TASK is "
+            "only for real requests). NEVER route an acknowledgement to "
             "SCHEDULING/REFILL/etc., and never re-trigger a task that the RECENT "
             "CONVERSATION shows was already completed (e.g. an appointment that was "
             "just booked).\n"
@@ -189,7 +197,9 @@ async def process_triage_message(
     profile: PatientProfile,
 ) -> tuple[TriageOutput, List[Any]]:
     """Pure interface for the Triage Agent."""
-    agent = create_triage_agent(ctx.llm)
+    # Triage is a tool-less classifier, so the tier registry maps it to the
+    # cheap/fast tier (see AGENT_MODEL_TIERS).
+    agent = create_triage_agent(ctx.model_for("triage"))
     return await run_agent(
         agent, message, deps=profile, message_history=message_history, ctx=ctx
     )

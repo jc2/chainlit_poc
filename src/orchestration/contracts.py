@@ -7,6 +7,9 @@ followed the format".
 
 Every patient-facing string lives in `patient_reply` (or `clarification_question`)
 so language choice stays with the agent, not hardcoded templates.
+
+This module is the shared VOCABULARY of the system: if you are reading the
+repo for the first time, start here (see docs/walkthrough.md, section 9).
 """
 
 from __future__ import annotations
@@ -35,7 +38,25 @@ class TriageIntent(str, Enum):
     REFILL = "REFILL"
     BILLING_QUESTION = "BILLING_QUESTION"
     SAME_DAY_SICK = "SAME_DAY_SICK"
+    # A genuine actionable request that fits NO specialist above (e.g. cancel an
+    # appointment, update contact data, a complaint). Routed to the collaboration
+    # specialist, which looks for an offline workflow that covers it.
+    OTHER_TASK = "OTHER_TASK"
+    # Small talk / acknowledgements only ("gracias", "ok"): no specialist runs.
     OTHER = "OTHER"
+
+
+# -------------------------------------------------------------------------
+# CollaborationWorkflow vocabulary: the offline-workflow MCP that covers what
+# EHREngine cannot resolve in-session. Workflow templates are discovered live
+# via list_workflows; these two names are the ones our flows depend on.
+# -------------------------------------------------------------------------
+ESCALATION_WORKFLOW = "human-escalation-triage"
+REFILL_WORKFLOW = "medication-refill-review"
+
+# The CollaborationWorkflow MCP toolbox (shared by every agent that can start
+# or follow up on an offline workflow).
+WORKFLOW_TOOLS = ["list_workflows", "start_workflow", "get_workflow_status"]
 
 
 # -------------------------------------------------------------------------
@@ -46,7 +67,7 @@ class MilestoneCard(BaseModel):
     booked, refill approved, cost estimated, escalation filed). ``kind`` selects
     the React element in ``public/elements``; ``props`` are its data."""
 
-    kind: Literal["patient", "appointment", "refill", "cost", "escalation"]
+    kind: Literal["patient", "appointment", "refill", "cost", "escalation", "workflow"]
     props: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -92,13 +113,41 @@ class NeedsHumanEscalation(BaseModel):
     )
     escalation_id: str = Field(
         default="",
-        description="Public escalation id returned by the report_human_escalation "
-        "tool. Leave empty only if the tool could not be called.",
+        description="The instance_id (as text) returned by starting the "
+        "'human-escalation-triage' workflow via start_workflow. Leave empty only "
+        "if the workflow could not be started.",
     )
     view_url: str = Field(
         default="",
-        description="Full URL the patient can use to view the escalation case. Copy "
-        "it from the report_human_escalation tool result's `detail_page_url` field.",
+        description="Full URL the patient can use to view the case, when one "
+        "exists. Escalations filed as CollaborationWorkflow instances have no "
+        "public page: leave this empty.",
+    )
+
+
+class WorkflowStarted(BaseModel):
+    """Terminal: the request was delegated to an OFFLINE CollaborationWorkflow
+    instance (staff/bots resolve it outside this session). Any specialist can
+    return it after a successful start_workflow call."""
+
+    model_config = ConfigDict(title="WorkflowStarted")
+
+    workflow_name: str = Field(
+        description="Template name that was started (e.g. 'medication-refill-review')."
+    )
+    instance_id: str = Field(
+        description="The instance_id from the start_workflow result (as a string)."
+    )
+    label: str = Field(
+        default="", description="Human-friendly label given to this run, if any."
+    )
+    summary: str = Field(
+        description="What was delegated and with which inputs (for staff/logs)."
+    )
+    patient_reply: str = Field(
+        description="What to tell the PATIENT (in the patient's language): the "
+        "request was received and will be worked on offline; reference the "
+        "instance id so they can ask about it later."
     )
 
 
@@ -170,6 +219,7 @@ SchedulingOutput = Union[
     SlotsOffered,
     NeedMoreInfo,
     SchedulingFailed,
+    WorkflowStarted,
     OutOfScope,
     NeedsHumanEscalation,
 ]
@@ -190,7 +240,7 @@ class RefillApproved(BaseModel):
     view_url: str = Field(
         default="",
         description="Full URL to view the refill request. Copy it from the "
-        "request_medication_refill result's `detail_page_url` field.",
+        "check_refill_status result's `detail_page_url` field.",
     )
     patient_reply: str = Field(
         description="Confirmation message for the patient, in the patient's language."
@@ -207,7 +257,7 @@ class RefillPendingReview(BaseModel):
     view_url: str = Field(
         default="",
         description="Full URL to view the refill request. Copy it from the "
-        "request_medication_refill result's `detail_page_url` field.",
+        "check_refill_status result's `detail_page_url` field.",
     )
     reason: str = Field(description="Why provider review or authorization is pending.")
     is_controlled_substance: bool = Field(
@@ -233,6 +283,7 @@ RefillOutput = Union[
     RefillApproved,
     RefillPendingReview,
     RefillDenied,
+    WorkflowStarted,
     NeedMoreInfo,
     OutOfScope,
     NeedsHumanEscalation,
@@ -256,7 +307,9 @@ class BillingInfo(BaseModel):
     )
 
 
-BillingOutput = Union[BillingInfo, NeedMoreInfo, OutOfScope, NeedsHumanEscalation]
+BillingOutput = Union[
+    BillingInfo, WorkflowStarted, NeedMoreInfo, OutOfScope, NeedsHumanEscalation
+]
 
 # -------------------------------------------------------------------------
 # Clinical Triage Flow Models (SAME_DAY_SICK)
@@ -266,14 +319,33 @@ BillingOutput = Union[BillingInfo, NeedMoreInfo, OutOfScope, NeedsHumanEscalatio
 # Universal Handler covers every branch WITHOUT new wiring.
 # -------------------------------------------------------------------------
 ClinicalTriageOutput = Union[
-    NeedsHumanEscalation, AppointmentBooked, SlotsOffered, NeedMoreInfo, OutOfScope
+    NeedsHumanEscalation,
+    AppointmentBooked,
+    SlotsOffered,
+    WorkflowStarted,
+    NeedMoreInfo,
+    OutOfScope,
+]
+
+# -------------------------------------------------------------------------
+# Collaboration Flow Models (OTHER_TASK)
+#
+# The catch-all specialist for requests no EHR-backed specialist covers: it
+# looks for an offline CollaborationWorkflow template and starts an instance.
+# Output-Type Reuse: composed purely from existing DTOs.
+# -------------------------------------------------------------------------
+CollaborationOutput = Union[
+    WorkflowStarted, NeedMoreInfo, OutOfScope, NeedsHumanEscalation
 ]
 
 
 # -------------------------------------------------------------------------
-# Intent -> EHR MCP tools (least privilege): the exact toolbox each specialist
-# may use, injected into its prompt. OTHER has no specialist (the orchestrator
-# answers small talk itself), so it has no entry here.
+# Intent -> MCP tools (least privilege): the exact toolbox each specialist may
+# use, injected into its prompt. EHREngine tools resolve things ONLINE (in
+# session); every specialist also carries the CollaborationWorkflow toolbox to
+# delegate OFFLINE whatever EHREngine can't do (escalations, refill reviews).
+# OTHER has no specialist (the orchestrator answers small talk itself), so it
+# has no entry here.
 # -------------------------------------------------------------------------
 MCP_TOOLS: dict[TriageIntent, list[str]] = {
     TriageIntent.SCHEDULING: [
@@ -282,24 +354,24 @@ MCP_TOOLS: dict[TriageIntent, list[str]] = {
         "schedule_appointment",
         "list_insurance_payers",
         "list_medical_specialties",
-        "report_human_escalation",
+        *WORKFLOW_TOOLS,
     ],
     TriageIntent.REFILL: [
         "list_patient_prescriptions",
-        "request_medication_refill",
         "check_refill_status",
-        "report_human_escalation",
+        *WORKFLOW_TOOLS,
     ],
     TriageIntent.BILLING_QUESTION: [
         "verify_insurance_eligibility",
         "estimate_visit_cost",
-        "report_human_escalation",
+        *WORKFLOW_TOOLS,
     ],
     TriageIntent.SAME_DAY_SICK: [
         "verify_insurance_eligibility",
         "list_medical_specialties",
         "check_provider_availability",
         "schedule_appointment",
-        "report_human_escalation",
+        *WORKFLOW_TOOLS,
     ],
+    TriageIntent.OTHER_TASK: [*WORKFLOW_TOOLS],
 }

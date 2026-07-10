@@ -50,7 +50,7 @@ sequenceDiagram
                     ID->>ORC: state.patient_id = patient_code<br/>add "patient" card
                     ORC-->>APP: result.patient_reply
                 else NeedsHumanEscalation
-                    ID->>ORC: _handle_escalation (file via report_human_escalation)
+                    ID->>ORC: _handle_escalation (start human-escalation-triage workflow)
                     ORC-->>APP: result.patient_reply + escalation card
                 else NeedMoreInfo
                     ID-->>ORC: clarification_question

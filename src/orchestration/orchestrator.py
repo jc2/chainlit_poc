@@ -19,6 +19,9 @@ Key patterns:
 A turn is ``run_turn(message, state, ctx)``: it mutates the caller's
 ``SessionState`` in place and returns a ``TurnResult`` (reply + milestone cards).
 Everything else (routing decisions, agent runs, MCP calls) is traced in Logfire.
+
+New to the repo? docs/walkthrough.md narrates this module's control flow
+step by step (life of a turn, sticky routing, handoff guarantees).
 """
 
 from __future__ import annotations
@@ -37,8 +40,10 @@ from src.orchestration.agent_common import (
     call_ehr_tool,
     coerce_dict,
     is_retryable,
+    start_workflow_instance,
 )
 from src.orchestration.contracts import (
+    ESCALATION_WORKFLOW,
     AppointmentBooked,
     BillingInfo,
     MilestoneCard,
@@ -52,11 +57,13 @@ from src.orchestration.contracts import (
     SchedulingFailed,
     SlotsOffered,
     TriageIntent,
+    WorkflowStarted,
 )
 from src.orchestration.identification_agent import process_identification_message
 from src.orchestration.specialists import (
     process_billing_message,
     process_clinical_triage_message,
+    process_collaboration_message,
     process_refill_message,
     process_scheduling_message,
 )
@@ -155,6 +162,9 @@ async def run_turn(message: str, state: SessionState, ctx: TurnContext) -> TurnR
     with logfire.span(
         "turn", patient_id=state.patient_id,
         active_intent=state.active_intent.value if state.active_intent else None,
+        # Chat-session id (also propagated to every child span via Logfire
+        # baggage in the UI layer) so one conversation groups in Logfire.
+        session_id=ctx.session_id or None,
     ):
         try:
             reply = await _drive_turn(message, state, ctx)
@@ -290,6 +300,7 @@ def _specialist_handlers() -> Dict[TriageIntent, SpecialistHandler]:
         TriageIntent.REFILL: process_refill_message,
         TriageIntent.BILLING_QUESTION: process_billing_message,
         TriageIntent.SAME_DAY_SICK: process_clinical_triage_message,
+        TriageIntent.OTHER_TASK: process_collaboration_message,
     }
 
 
@@ -400,6 +411,15 @@ async def _route_to_specialist(
             specialty=result.specialty,
             coverage_details=result.coverage_details,
         )
+    elif isinstance(result, WorkflowStarted):
+        ctx.add_card(
+            "workflow",
+            patient_id=state.patient_id,
+            workflow_name=result.workflow_name,
+            instance_id=result.instance_id,
+            label=result.label,
+            summary=result.summary,
+        )
 
     if isinstance(
         result,
@@ -410,6 +430,7 @@ async def _route_to_specialist(
             RefillPendingReview,
             RefillDenied,
             BillingInfo,
+            WorkflowStarted,
         ),
     ):
         return result.patient_reply
@@ -420,7 +441,8 @@ async def _route_to_specialist(
 # -------------------------------------------------------------------------
 # Human escalation: demographics capture, deterministic filing & cards
 # -------------------------------------------------------------------------
-# identify_patient args -> report_human_escalation reported_* fields.
+# identify_patient args -> the reported_* fields woven into the escalation
+# workflow's escalation_context bundle.
 _IDENTIFY_ARG_MAP = {
     "name": "reported_name",
     "phone_number": "reported_phone",
@@ -486,7 +508,7 @@ def _identification_summary(result: Dict[str, Any]) -> Dict[str, Any]:
 
 def _extract_demographics(messages: List[Any]) -> Dict[str, str]:
     """Pull the latest identify_patient tool-call args from a message history and
-    map them to report_human_escalation's reported_* fields (best effort)."""
+    map them to the reported_* demographics fields (best effort)."""
     found: Dict[str, str] = {}
     for m in messages:
         for part in getattr(m, "parts", []):
@@ -534,26 +556,31 @@ async def _file_escalation(
     intent: Optional[TriageIntent],
     source: str,
 ) -> tuple[str, str]:
-    """Deterministically create a human escalation via the EHR MCP. Returns
-    ``(view_url, escalation_id)``. Raises if the MCP call fails."""
+    """Deterministically file a human escalation by starting a CollaborationWorkflow
+    '{human-escalation-triage}' instance (the EHR has no escalation tool). Returns
+    ``(view_url, escalation_id)`` — view_url is always empty (offline cases have no
+    public page); escalation_id is the workflow instance id. Raises if the MCP
+    call fails."""
     demo = _demographics_for(state)
-    args = {
-        "reported_name": demo.get("reported_name", ""),
-        "reported_phone": demo.get("reported_phone", ""),
-        "reported_identification_number": demo.get("reported_identification_number", ""),
-        "initial_intent": (intent.value if intent else source) or "unknown",
-        "failure_reason": reason or "The assistant could not complete the request.",
-        "patient_id": state.patient_id or "",
-        "agent_notes": context_summary or "",
-    }
+    initial_intent = (intent.value if intent else source) or "unknown"
+    escalation_context = (
+        f"Patient identity: name={demo.get('reported_name') or 'unknown'}, "
+        f"phone={demo.get('reported_phone') or 'unknown'}, "
+        f"identification_number={demo.get('reported_identification_number') or 'unknown'}, "
+        f"patient_code={state.patient_id or 'unknown'}.\n"
+        f"Initial intent: {initial_intent}.\n"
+        f"Failure: {reason or 'The assistant could not complete the request.'}\n"
+        f"What happened: {context_summary or 'No further notes.'}\n"
+        f"Filed deterministically by the orchestrator (source={source}); no agent "
+        "was able to complete the escalation in-session."
+    )
     logfire.info("filing human escalation deterministically (source={source})", source=source)
-    result = await call_ehr_tool("report_human_escalation", args, state.patient_id)
-    if isinstance(result, dict):
-        # The EHR MCP returns the link as `detail_page_url` (older builds used
-        # `view_url`); accept either so the in-card link always resolves.
-        url = result.get("detail_page_url") or result.get("view_url") or ""
-        return str(url), str(result.get("escalation_id") or "")
-    return "", ""
+    instance = await start_workflow_instance(
+        ESCALATION_WORKFLOW,
+        {"escalation_context": escalation_context},
+        label=f"escalation: {initial_intent} ({state.patient_id or 'unidentified'})",
+    )
+    return "", str(instance.get("instance_id") or "")
 
 
 def _add_escalation_card(
@@ -586,17 +613,17 @@ async def _handle_escalation(
     source: str,
     intent: Optional[TriageIntent] = None,
 ) -> str:
-    """Centralized NeedsHumanEscalation handling: ensure the case is filed in the
-    EHR (agent-driven, with a deterministic fallback for the tool-less triage)
-    and show the card."""
+    """Centralized NeedsHumanEscalation handling: ensure the case really exists
+    as a CollaborationWorkflow instance (agent-driven, with a deterministic
+    fallback for the tool-less triage) and show the card."""
     logfire.warn(
         "escalation to human (source={source}): {reason}", source=source, reason=result.reason
     )
     view_url = result.view_url or ""
     escalation_id = result.escalation_id or ""
-    if not view_url:
-        # The agent didn't (or couldn't) file it -> do it ourselves (best effort;
-        # still show the card even if the case could not be created).
+    if not escalation_id:
+        # The agent didn't (or couldn't) start the workflow -> do it ourselves
+        # (best effort; still show the card even if the case could not be created).
         try:
             view_url, escalation_id = await _file_escalation(
                 state,
@@ -606,7 +633,7 @@ async def _handle_escalation(
                 source=source,
             )
         except Exception as exc:  # noqa: BLE001 - best effort fallback
-            logfire.warn("deterministic report_human_escalation failed: {error}", error=str(exc))
+            logfire.warn("deterministic escalation workflow start failed: {error}", error=str(exc))
     _add_escalation_card(
         state, ctx, view_url=view_url, escalation_id=escalation_id,
         reason=result.reason, intent=intent,

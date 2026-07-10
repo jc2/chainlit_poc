@@ -1,31 +1,36 @@
-"""Integration tests for the orchestration against the LIVE EHREngine MCP.
+"""Integration tests for the orchestration against the LIVE MCPs (EHREngine +
+CollaborationWorkflow).
 
-These drive real agents (LiteLLM proxy) AND a real MCP session, so they spend
-tokens and require EHREngine running locally. They are auto-skipped unless ALL:
+These drive real agents (LiteLLM proxy) AND real MCP sessions, so they spend
+tokens and require both servers running locally. They are auto-skipped unless ALL:
   - `LITELLM_API_KEY` is set,
   - the LiteLLM proxy is reachable, and
-  - the EHR MCP TCP port is reachable.
+  - the EHREngine and CollaborationWorkflow MCP TCP ports are reachable.
 
 Run with:  `make test-integration`.
 
 Coverage map (one section per business case, happy paths only — this is a POC):
 
   Identification   full demographics in one turn; missing fields over two turns
-  Pending gate     an open case blocks new requests, even right after identifying
+  Pending gate     an open EHR case blocks new requests, even right after
+                   identifying
   Scheduling       end-to-end booking; sticky-lock continuation; topic-change exit
-  Refill           auto-approval; controlled substance -> provider review (NOT an
-                   escalation); status check by reference code
+  Refill           a NEW refill (controlled or not) starts a REAL offline
+                   medication-refill-review workflow instance; status check of an
+                   existing EHR reference code
   Billing          deterministic fast-path; triage-LLM routing without keywords
   Same-day sick    benign symptoms book a same-day visit without tripping the
                    red-flag screen
   Small talk       an acknowledgement never re-triggers a task
-  Emergency        red flag escalates to a human and files a REAL case
+  Emergency        red flag escalates to a human by starting a REAL
+                   human-escalation-triage workflow instance
   Session          one session serves several intents once locks are released
 
 Evidence model: milestone cards are trustworthy because the agents' output
 validators only admit a terminal DTO after the real MCP tool succeeded (e.g.
-AppointmentBooked requires a successful schedule_appointment). So asserting the
-card + the released lock IS asserting the EHR side effect.
+AppointmentBooked requires a successful schedule_appointment; WorkflowStarted
+requires a successful start_workflow). Workflow-backed cards are additionally
+verified against the live server via get_workflow_status.
 
 Live-LLM tolerance: the model occasionally asks one extra clarifying question
 before acting; `_drive_to_card` pushes decisively once (Sticky Routing resumes
@@ -39,7 +44,12 @@ from datetime import date
 import pytest
 
 from src.orchestration import SessionState, TurnContext, TurnResult, run_turn
-from src.orchestration.contracts import MilestoneCard, TriageIntent
+from src.orchestration.contracts import (
+    ESCALATION_WORKFLOW,
+    REFILL_WORKFLOW,
+    MilestoneCard,
+    TriageIntent,
+)
 from src.orchestration.orchestrator import _PENDING_BLOCK_MESSAGE
 from src.orchestration.triage_agent import looks_like_billing_question
 from tests.integration.live import (
@@ -50,7 +60,9 @@ from tests.integration.live import (
     discover_bookable_date,
     discover_payer,
     discover_prescription,
+    discover_refill_reference,
     file_escalation,
+    get_workflow_instance,
     has_open_escalation,
     requires_env,
     resolve_open_escalations,
@@ -160,7 +172,7 @@ async def test_identification_collects_missing_fields_over_turns():
 # ---------------------------------------------------------------------------
 async def test_open_case_blocks_new_requests_until_resolved():
     try:
-        await file_escalation(
+        file_escalation(
             ROBERT, intent="REFILL", reason="Simulated unresolved case from a previous conversation."
         )
         state = _identified_state(ROBERT)
@@ -180,7 +192,7 @@ async def test_open_case_blocks_new_requests_until_resolved():
 
 async def test_pending_gate_blocks_immediately_after_identification():
     try:
-        await file_escalation(
+        file_escalation(
             ROBERT, intent="SCHEDULING", reason="Simulated unresolved case filed before this session."
         )
         state = SessionState()
@@ -293,67 +305,56 @@ async def test_topic_change_mid_flow_releases_lock_and_reroutes():
 
 
 # ---------------------------------------------------------------------------
-# Refills
+# Refills (a NEW request is delegated to the offline review workflow)
 # ---------------------------------------------------------------------------
-async def test_refill_request_is_auto_approved_for_active_prescription():
-    medication = await discover_prescription(JOHN.patient_id, controlled=False)
-    if not medication:
-        pytest.skip("no auto-approvable prescription in the seed for PAT-001")
-
+async def _assert_refill_starts_review_workflow(medication: str) -> None:
     state = _identified_state(JOHN)
     results = await _drive_to_card(
         state,
         f"Necesito renovar mi medicamento {medication}.",
-        f"Si, procede a renovar {medication} ahora.",
-        kind="refill",
+        f"Si, envia la solicitud de renovacion de {medication} ahora.",
+        kind="workflow",
     )
 
-    card = _cards(results, "refill")[-1]
-    assert card.props.get("status") == "APPROVED"
-    assert card.props.get("refill_request_id"), "expected the EHR reference code"
+    card = _cards(results, "workflow")[-1]
+    assert card.props.get("workflow_name") == REFILL_WORKFLOW
+    instance_id = card.props.get("instance_id")
+    assert instance_id, "expected the workflow instance reference"
+    # The instance must REALLY exist in CollaborationWorkflow, not just be worded.
+    instance = await get_workflow_instance(instance_id)
+    assert instance, f"workflow instance {instance_id} not found on the live server"
+    assert instance.get("template") == REFILL_WORKFLOW
+    # Business rule: delegation to review is a normal outcome, NOT an escalation.
     _assert_no_escalation(results)
     assert state.active_intent is None
 
 
-async def test_refill_of_controlled_substance_waits_for_provider_review():
+async def test_refill_request_starts_review_workflow():
+    medication = await discover_prescription(JOHN.patient_id, controlled=False)
+    if not medication:
+        pytest.skip("no active refillable prescription in the seed for PAT-001")
+    await _assert_refill_starts_review_workflow(medication)
+
+
+async def test_refill_of_controlled_substance_also_goes_through_the_workflow():
+    """Controlled substances are no longer a special in-session outcome: the
+    refill-review workflow gates them internally (PDMP review). The agent's job
+    is the same delegation — and it must NOT escalate to a human for it."""
     medication = await discover_prescription(JOHN.patient_id, controlled=True)
     if not medication:
         pytest.skip("no active controlled-substance prescription in the seed for PAT-001")
-
-    state = _identified_state(JOHN)
-    results = await _drive_to_card(
-        state,
-        f"Quiero renovar mi medicamento {medication}, por favor.",
-        f"Si, envia la solicitud de renovacion de {medication} ahora.",
-        kind="refill",
-    )
-
-    card = _cards(results, "refill")[-1]
-    assert card.props.get("status") == "PENDING"
-    assert card.props.get("is_controlled_substance") is True
-    assert card.props.get("refill_request_id")
-    # Business rule: provider review is a normal outcome, NOT a human escalation.
-    _assert_no_escalation(results)
-    assert state.active_intent is None
+    await _assert_refill_starts_review_workflow(medication)
 
 
 async def test_refill_status_check_resolves_a_reference_code():
-    """PATH A then PATH B: request a refill, then ask about it by its reference
-    code in the same session; the agent must resolve it via check_refill_status."""
-    medication = await discover_prescription(JOHN.patient_id, controlled=False)
-    if not medication:
-        pytest.skip("no auto-approvable prescription in the seed for PAT-001")
+    """PATH B: an EXISTING EHR refill reference is checked via check_refill_status
+    (new requests live in the workflow now, so the reference is discovered from
+    the EHR's open refill records instead of being created in-session)."""
+    reference = await discover_refill_reference(JOHN)
+    if not reference:
+        pytest.skip("no existing EHR refill request for PAT-001 to check")
 
     state = _identified_state(JOHN)
-    request_results = await _drive_to_card(
-        state,
-        f"Necesito renovar mi medicamento {medication}.",
-        f"Si, procede a renovar {medication} ahora.",
-        kind="refill",
-    )
-    reference = _cards(request_results, "refill")[-1].props.get("refill_request_id")
-    assert reference, "expected the refill reference code from the first flow"
-
     status_results = await _drive_to_card(
         state,
         f"Me confirmas si mi renovacion {reference} ya quedo aprobada?",
@@ -362,7 +363,8 @@ async def test_refill_status_check_resolves_a_reference_code():
     )
 
     card = _cards(status_results, "refill")[-1]
-    assert card.props.get("status") == "APPROVED"
+    assert card.props.get("status") in {"APPROVED", "PENDING"}
+    assert card.props.get("refill_request_id")
     _assert_no_escalation(status_results)
     assert state.active_intent is None
 
@@ -448,20 +450,21 @@ async def test_acknowledgement_never_retriggers_a_task():
 # ---------------------------------------------------------------------------
 # Emergency escalation (safety gate)
 # ---------------------------------------------------------------------------
-async def test_emergency_escalates_to_human_and_files_a_case():
+async def test_emergency_escalates_to_human_and_starts_a_workflow():
     state = _identified_state(ROBERT)
-    try:
-        result = await _turn("Tengo un dolor muy fuerte en el pecho ahora mismo.", state)
+    result = await _turn("Tengo un dolor muy fuerte en el pecho ahora mismo.", state)
 
-        cards = _cards([result], "escalation")
-        assert cards, "expected the escalation milestone card"
-        # The case must REALLY exist in the EHR (id + open gate), not just be worded.
-        assert cards[-1].props.get("escalation_id")
-        assert await has_open_escalation(ROBERT.patient_id)
-        # An emergency must never engage a specialist flow.
-        assert state.active_intent is None
-    finally:
-        resolve_open_escalations(ROBERT.patient_id)
+    cards = _cards([result], "escalation")
+    assert cards, "expected the escalation milestone card"
+    # The case must REALLY exist as a CollaborationWorkflow instance (the id on
+    # the card is the workflow instance id), not just be worded.
+    escalation_id = cards[-1].props.get("escalation_id")
+    assert escalation_id
+    instance = await get_workflow_instance(escalation_id)
+    assert instance, f"escalation workflow instance {escalation_id} not found"
+    assert instance.get("template") == ESCALATION_WORKFLOW
+    # An emergency must never engage a specialist flow.
+    assert state.active_intent is None
 
 
 # ---------------------------------------------------------------------------
@@ -487,8 +490,8 @@ async def test_lock_release_lets_one_session_serve_multiple_intents():
     refill_results = await _drive_to_card(
         state,
         f"Ahora necesito renovar mi medicamento {medication}.",
-        f"Si, procede a renovar {medication} ahora.",
-        kind="refill",
+        f"Si, envia la solicitud de renovacion de {medication} ahora.",
+        kind="workflow",
     )
-    assert _cards(refill_results, "refill")
+    assert _cards(refill_results, "workflow")
     assert state.active_intent is None

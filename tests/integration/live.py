@@ -1,4 +1,5 @@
-"""Shared helpers for integration tests against the LIVE EHREngine MCP.
+"""Shared helpers for integration tests against the LIVE MCPs (EHREngine +
+CollaborationWorkflow).
 
 Two robustness rules learned from real failures live here:
 
@@ -6,11 +7,11 @@ Two robustness rules learned from real failures live here:
    loses a prescription, the availability window moves, insurance is random).
    Every test resolves its payer / medication / bookable date through the MCP
    first and skips when the seed cannot support the scenario.
-2. CLEAN the escalation gate. A failed or intentional escalation files a REAL
-   open (NEW) case, and the orchestrator's pending gate then blocks that patient
-   in every later turn — including the next test run. Resolution is a staff
-   action with no MCP tool, so we reach the EHR's Django ORM inside its Docker
-   container (best effort).
+2. CLEAN the escalation gate. An open (NEW) EHR case makes the orchestrator's
+   pending gate block that patient in every later turn — including the next
+   test run. Creating and resolving cases are staff actions with no MCP tool
+   (escalations are FILED as CollaborationWorkflow instances now), so both
+   reach the EHR's Django ORM inside its Docker container (best effort).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict
 
 from src.config import get_settings
-from src.orchestration.agent_common import call_ehr_tool
+from src.orchestration.agent_common import call_collab_tool, call_ehr_tool, coerce_dict
 
 load_dotenv()
 
@@ -52,6 +53,10 @@ def mcp_reachable() -> bool:
     return _tcp_reachable(get_settings().ehr_mcp_url, 80)
 
 
+def collab_reachable() -> bool:
+    return _tcp_reachable(get_settings().collab_mcp_url, 80)
+
+
 def litellm_ready() -> bool:
     return bool(os.getenv("LITELLM_API_KEY")) and _tcp_reachable(
         get_settings().litellm_proxy_url, 8787
@@ -59,8 +64,11 @@ def litellm_ready() -> bool:
 
 
 requires_env = pytest.mark.skipif(
-    not litellm_ready() or not mcp_reachable(),
-    reason="needs LITELLM_API_KEY, reachable LiteLLM proxy, and EHREngine MCP",
+    not litellm_ready() or not mcp_reachable() or not collab_reachable(),
+    reason=(
+        "needs LITELLM_API_KEY, reachable LiteLLM proxy, EHREngine MCP and "
+        "CollaborationWorkflow MCP"
+    ),
 )
 
 
@@ -131,6 +139,25 @@ async def discover_prescription(patient_id: str, *, controlled: bool) -> Optiona
     return None
 
 
+async def discover_refill_reference(seed: SeedPatient) -> Optional[str]:
+    """An existing EHR refill request reference (public_id) for the patient,
+    discovered via identify_patient's pending_refill_requests. New refills are
+    delegated to the offline workflow now, so status checks need a reference
+    that already exists in the EHR (e.g. from a completed workflow or old data)."""
+    result = await call_ehr_tool(
+        "identify_patient",
+        {
+            "name": seed.name,
+            "phone_number": seed.phone,
+            "identification_number": seed.identification_number,
+        },
+    )
+    for refill in (result or {}).get("pending_refill_requests", []):
+        if refill.get("public_id"):
+            return str(refill["public_id"])
+    return None
+
+
 async def discover_bookable_date(
     patient_id: str, specialty: str = "GENERAL_PRACTICE", days_ahead: int = 7
 ) -> Optional[str]:
@@ -150,7 +177,28 @@ async def discover_bookable_date(
 
 
 # ---------------------------------------------------------------------------
-# Escalation gate management
+# CollaborationWorkflow discovery (deterministic MCP calls, no LLM)
+# ---------------------------------------------------------------------------
+async def get_workflow_instance(instance_id: str | int) -> Optional[dict]:
+    """The full state of a workflow instance, or None when it does not exist.
+    Used to verify that a WorkflowStarted/escalation card points at a REAL
+    CollaborationWorkflow instance."""
+    result = coerce_dict(
+        await call_collab_tool("get_workflow_status", {"instance_id": int(instance_id)})
+    )
+    if not isinstance(result, dict) or not result.get("ok"):
+        return None
+    instance = result.get("instance")
+    return instance if isinstance(instance, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Escalation gate management (EHR-side, via the Django ORM)
+#
+# Escalations are now FILED as CollaborationWorkflow instances, so the EHR has
+# no MCP tool to create or resolve HumanEscalation records. The pending gate
+# still guards EHR-side cases (created by staff or by workflow tasks), so the
+# gate tests build that state directly in the EHR's database.
 # ---------------------------------------------------------------------------
 async def has_open_escalation(patient_id: str) -> bool:
     result = await call_ehr_tool(
@@ -159,24 +207,36 @@ async def has_open_escalation(patient_id: str) -> bool:
     return bool(isinstance(result, dict) and result.get("has_pending"))
 
 
-async def file_escalation(seed: SeedPatient, *, intent: str, reason: str) -> str:
-    """Create a real open case for a patient — the state a failed flow (or an
-    emergency) leaves behind — so gate behavior can be tested without an LLM."""
-    result = await call_ehr_tool(
-        "report_human_escalation",
-        {
-            **seed.demographics,
-            "initial_intent": intent,
-            "failure_reason": reason,
-            "patient_id": seed.patient_id,
-            "agent_notes": "Created by tests/integration (safe to resolve).",
-        },
-        seed.patient_id,
+_CREATE_SNIPPET = (
+    "from clinic.models import HumanEscalation\n"
+    "esc = HumanEscalation.objects.create(patient_id={patient_id!r}, "
+    "reported_name={name!r}, reported_phone={phone!r}, "
+    "reported_identification_number={identification!r}, "
+    "initial_intent={intent!r}, failure_reason={reason!r}, "
+    "agent_notes='Created by tests/integration (safe to resolve).')\n"
+    "print(esc.public_id)\n"
+)
+
+
+def file_escalation(seed: SeedPatient, *, intent: str, reason: str) -> str:
+    """Create a real open (NEW) EHR case for a patient — the state a staff- or
+    workflow-filed escalation leaves behind — so gate behavior can be tested
+    without an LLM. Skips the test when docker/the container is unavailable."""
+    snippet = _CREATE_SNIPPET.format(
+        patient_id=seed.patient_id,
+        name=seed.name,
+        phone=seed.phone,
+        identification=seed.identification_number,
+        intent=intent,
+        reason=reason,
     )
-    assert isinstance(result, dict) and result.get("success"), (
-        f"could not file a test escalation for {seed.patient_id}: {result}"
-    )
-    return str(result.get("escalation_id") or "")
+    proc = _django_shell(snippet)
+    if proc is None or proc.returncode != 0:
+        pytest.skip(
+            f"could not create a test escalation for {seed.patient_id} "
+            f"(is the '{EHR_CONTAINER}' docker container up?)"
+        )
+    return proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
 
 
 _RESOLVE_SNIPPET = (
@@ -188,13 +248,11 @@ _RESOLVE_SNIPPET = (
 )
 
 
-def resolve_open_escalations(*patient_ids: str) -> bool:
-    """Mark every open (NEW) case of the given patients RESOLVED via the EHR's
-    Django shell inside its container. Best effort: returns False when docker or
-    the container is unavailable (callers should then skip, not fail)."""
-    snippet = _RESOLVE_SNIPPET.format(codes=list(patient_ids))
+def _django_shell(snippet: str) -> Optional[subprocess.CompletedProcess]:
+    """Run a snippet in the EHR's Django shell inside its container. Returns
+    None when docker or the container is unavailable."""
     try:
-        proc = subprocess.run(
+        return subprocess.run(
             [
                 "docker", "exec", EHR_CONTAINER,
                 "uv", "run", "python", "manage.py", "shell", "-c", snippet,
@@ -204,5 +262,12 @@ def resolve_open_escalations(*patient_ids: str) -> bool:
             timeout=90,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0
+        return None
+
+
+def resolve_open_escalations(*patient_ids: str) -> bool:
+    """Mark every open (NEW) case of the given patients RESOLVED via the EHR's
+    Django shell inside its container. Best effort: returns False when docker or
+    the container is unavailable (callers should then skip, not fail)."""
+    proc = _django_shell(_RESOLVE_SNIPPET.format(codes=list(patient_ids)))
+    return proc is not None and proc.returncode == 0

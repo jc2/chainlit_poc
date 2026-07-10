@@ -39,12 +39,16 @@ _PAUSE_SECONDS = float(os.getenv("E2E_PAUSE_SECONDS", "2"))
 
 
 def _mcp_reachable() -> bool:
-    url = urlparse(get_settings().ehr_mcp_url)
-    try:
-        with socket.create_connection((url.hostname or "127.0.0.1", url.port or 80), timeout=1.0):
-            return True
-    except OSError:
-        return False
+    for mcp_url in (get_settings().ehr_mcp_url, get_settings().collab_mcp_url):
+        url = urlparse(mcp_url)
+        try:
+            with socket.create_connection(
+                (url.hostname or "127.0.0.1", url.port or 80), timeout=1.0
+            ):
+                continue
+        except OSError:
+            return False
+    return True
 
 
 def _litellm_api_key() -> str:
@@ -64,7 +68,10 @@ def _litellm_reachable() -> bool:
 
 requires_env = pytest.mark.skipif(
     not _litellm_api_key() or not _litellm_reachable() or not _mcp_reachable(),
-    reason="needs LITELLM_API_KEY, reachable LiteLLM proxy, and EHREngine MCP",
+    reason=(
+        "needs LITELLM_API_KEY, reachable LiteLLM proxy, EHREngine MCP and "
+        "CollaborationWorkflow MCP"
+    ),
 )
 
 
@@ -249,21 +256,23 @@ def test_scheduling_flow(chainlit_base_url: str, page: Page) -> None:
 @pytest.mark.integration
 @requires_env
 def test_refill_flow(chainlit_base_url: str, page: Page) -> None:
-    # Discover a medication the refill engine will auto-APPROVE instead of
-    # hardcoding seed data: a previous hardcoded pick (metformin for PAT-003)
-    # stopped existing in the seed, and the agent -- correctly -- escalated a
-    # "medication not in the record" dead-end, failing the test.
+    # Discover an active refillable medication instead of hardcoding seed data:
+    # a previous hardcoded pick (metformin for PAT-003) stopped existing in the
+    # seed, and the agent -- correctly -- escalated a "medication not in the
+    # record" dead-end, failing the test. A NEW refill request is delegated to
+    # the offline medication-refill-review workflow, so the milestone is the
+    # WorkflowCard (not an in-session approval).
     medication = _discover_refillable("PAT-001")
     if not medication:
-        pytest.skip("no auto-approvable prescription for PAT-001 in the EHR seed")
+        pytest.skip("no active refillable prescription for PAT-001 in the EHR seed")
 
     _open(page, chainlit_base_url)
     _identify(page, "John Smith", "555-0101", "ID-100001")
     _expect_card(
         page,
         f"Necesito renovar mi medicamento {medication}.",
-        "Refill approved",  # the RefillCard title
-        f"Si, procede a renovar {medication} ahora.",
+        "Request sent to our team",  # the WorkflowCard title
+        f"Si, envia la solicitud de renovacion de {medication} ahora.",
     )
 
 

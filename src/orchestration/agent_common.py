@@ -1,8 +1,13 @@
 """Everything the LLM agents share, in one place.
 
+New to the repo? Start with docs/walkthrough.md — it explains how these pieces
+fit together and in which order to read them.
+
 Reading order for the sections below:
 1. LLM wiring          — the one model every agent runs on (LiteLLM proxy).
 2. EHR MCP wiring      — how tools reach EHREngine (Zero-Trust X-Patient-Id).
+2b. Collaboration MCP  — offline workflows (trusted username injection).
+2c. Tool catalog cache — both MCPs' tools, fetched once at startup.
 3. Retry policy        — which failures are transient and worth retrying.
 4. Tool-result parsing — "did the tool really run and succeed?" helpers.
 5. PatientProfile      — the typed deps injected into every agent.
@@ -17,7 +22,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
+from enum import Enum
 from functools import lru_cache
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -32,11 +40,20 @@ from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.providers.litellm import LiteLLMProvider
 
 from src.config import get_settings
-from src.orchestration.contracts import MilestoneCard, NeedsHumanEscalation
+from src.orchestration.contracts import (
+    ESCALATION_WORKFLOW,
+    MCP_TOOLS,
+    MilestoneCard,
+    NeedsHumanEscalation,
+    WorkflowStarted,
+)
 
 # ---------------------------------------------------------------------------
-# 1. LLM wiring — the POC runs ONE fixed model (LLM_MODEL in .env) through the
-#    Headroom LiteLLM proxy (default http://localhost:8787).
+# 1. LLM wiring — every agent runs through the Headroom LiteLLM proxy
+#    (default http://localhost:8787), but not necessarily on the SAME model:
+#    agents are mapped onto three capability/cost TIERS (see ModelTier and
+#    AGENT_MODEL_TIERS below). With no extra env vars all three tiers resolve
+#    to LLM_MODEL, so today's one-model setup keeps working unchanged.
 # ---------------------------------------------------------------------------
 _MAX_TOKENS = 8192
 
@@ -47,23 +64,76 @@ _http_client = httpx.AsyncClient(
 )
 
 
+class ModelTier(str, Enum):
+    """The three capability/cost levels agents are mapped onto.
+
+    Two independent knobs make this flexible without touching agent code:
+    - WHICH MODEL ID backs each tier: ``.env`` (``LLM_MODEL_TIER1..3``, all
+      defaulting to ``LLM_MODEL``).
+    - WHICH AGENT uses which tier: the ``AGENT_MODEL_TIERS`` registry below.
+    """
+
+    TIER_1 = "tier1"  # fast/cheap: classification-style agents with no tools
+    TIER_2 = "tier2"  # standard: tool-calling agents (the default workhorse)
+    TIER_3 = "tier3"  # strongest: complex / safety-critical flows
+
+
+# Agent role -> tier: THE single place to decide which model class runs each
+# LLM agent. The orchestrator itself has no entry on purpose — it is
+# deterministic Python (routing, gates, fallbacks) and never calls a model.
+# Rationale per role:
+# - triage is a pure classifier with no tools -> cheapest tier is enough.
+# - tool-calling agents (identification + most specialists) need reliable
+#   function-calling discipline -> standard tier.
+# - clinical_triage does the red-flag safety screen AND books visits -> give
+#   it the strongest tier (free today, since all tiers default to one model).
+AGENT_MODEL_TIERS: Dict[str, ModelTier] = {
+    "identification": ModelTier.TIER_2,
+    "triage": ModelTier.TIER_1,
+    "scheduling": ModelTier.TIER_2,
+    "refill": ModelTier.TIER_2,
+    "billing": ModelTier.TIER_2,
+    "clinical_triage": ModelTier.TIER_3,
+    "collaboration": ModelTier.TIER_2,
+}
+
+
 def _proxy_base_url() -> str:
     """Normalize the LiteLLM proxy URL for the OpenAI-compatible client."""
     url = get_settings().litellm_proxy_url.rstrip("/")
     return url if url.endswith("/v1") else f"{url}/v1"
 
 
-@lru_cache(maxsize=1)
-def get_model() -> OpenAIChatModel:
+@lru_cache(maxsize=len(ModelTier))
+def get_model(tier: ModelTier = ModelTier.TIER_2) -> OpenAIChatModel:
+    """The (cached) Pydantic AI model object backing a tier.
+
+    One `OpenAIChatModel` per tier, built lazily and reused for the whole
+    process (models are stateless; the per-turn state lives in message
+    histories, never in the model object)."""
+    settings = get_settings()
+    model_id = {
+        ModelTier.TIER_1: settings.llm_model_tier1,
+        ModelTier.TIER_2: settings.llm_model_tier2,
+        ModelTier.TIER_3: settings.llm_model_tier3,
+    }[tier]
     provider = LiteLLMProvider(
         api_base=_proxy_base_url(),
-        api_key=get_settings().litellm_api_key or "litellm-placeholder",
+        api_key=settings.litellm_api_key or "litellm-placeholder",
         http_client=_http_client,
     )
-    return OpenAIChatModel(get_settings().llm_model, provider=provider)
+    return OpenAIChatModel(model_id, provider=provider)
+
+
+def get_model_for_role(role: str) -> OpenAIChatModel:
+    """Resolve an agent role ("triage", "refill", ...) to its tier's model via
+    the AGENT_MODEL_TIERS registry. Unknown roles get the standard tier, so a
+    new agent works before anyone remembers to register it."""
+    return get_model(AGENT_MODEL_TIERS.get(role, ModelTier.TIER_2))
 
 
 def build_model_settings() -> OpenAIChatModelSettings:
+    """Shared generation settings (every tier uses the same caps for now)."""
     return OpenAIChatModelSettings(
         max_tokens=_MAX_TOKENS, temperature=get_settings().temperature
     )
@@ -95,8 +165,7 @@ async def call_ehr_tool(
     """Call a single EHR MCP tool deterministically (no LLM).
 
     Used by the orchestrator for control-flow tools (``check_pending_escalation``)
-    and as a safety-net for ``report_human_escalation`` when there is no agent in
-    the loop (e.g. the tool-less triage classifier, or a runtime failure).
+    and by the integration tests' seed discovery.
     """
     with logfire.span(
         "call_ehr_tool (deterministic)",
@@ -106,6 +175,370 @@ async def call_ehr_tool(
     ):
         server = build_ehr_toolset(patient_id)
         return await server.direct_call_tool(tool_name, args)
+
+
+# ---------------------------------------------------------------------------
+# 2b. CollaborationWorkflow MCP wiring — the OFFLINE side. Whatever EHREngine
+#     cannot resolve in-session (human escalations, refill reviews, future
+#     back-office tasks) is delegated as a workflow instance that staff/bots
+#     resolve later. Every LLM call goes through ONE trusted gateway
+#     (process_tool_call) that:
+#     1. injects the registered WorkflowUser `username` DETERMINISTICALLY (like
+#        X-Patient-Id, never an argument the model could hallucinate);
+#     2. repairs the malformed start_workflow payload shapes weaker models
+#        produce (JSON-string 'inputs', dot-notation, fields left top-level);
+#     3. converts the server's structural failures ({"ok": false, ...}) into
+#        ModelRetry, so the error comes back to the model as MANDATORY
+#        corrective feedback instead of a normal result it can ignore. Real
+#        failure this fixes: Gemini kept calling start_workflow with inputs={}
+#        in a loop, never reading the ok=false payload.
+# ---------------------------------------------------------------------------
+# Args of start_workflow that belong at the TOP level; anything else the model
+# put there is a misplaced workflow input and gets folded into 'inputs'.
+_COLLAB_CONTROL_ARGS = {"username", "name", "version", "label", "inputs", "instance_id"}
+# Tool-retry budget for the collab toolset: each ModelRetry raised by the
+# gateway consumes one, so the model gets several corrective rounds instead of
+# the framework default of 1.
+_COLLAB_TOOL_RETRIES = 4
+
+
+def _normalize_start_workflow_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Repair the payload shapes weaker models produce for ``start_workflow``:
+    a JSON-string ``inputs``, dot-notated keys (``inputs.patient_code``) or
+    workflow fields left at the top level are all folded into the single nested
+    ``inputs`` dict the server requires."""
+    fixed = dict(args)
+    inputs = fixed.get("inputs")
+    if isinstance(inputs, str):
+        inputs = coerce_dict(inputs)
+    inputs = dict(inputs) if isinstance(inputs, dict) else {}
+    for key in list(fixed):
+        if key.startswith("inputs."):
+            inputs[key[len("inputs."):]] = fixed.pop(key)
+    for key in list(fixed):
+        if key not in _COLLAB_CONTROL_ARGS:
+            inputs[key] = fixed.pop(key)
+    fixed["inputs"] = inputs
+    version = fixed.get("version")
+    if isinstance(version, str) and version.strip().isdigit():
+        fixed["version"] = int(version.strip())
+    return fixed
+
+
+def _collab_failure_feedback(name: str, args: dict[str, Any], data: dict[str, Any]) -> str:
+    """Corrective retry message built from the server's own error payload, so
+    the model fixes exactly what failed instead of resending the same call."""
+    lines = [
+        f"{name} FAILED ({data.get('error_type') or 'error'}): "
+        f"{data.get('error') or 'unknown error'}."
+    ]
+    details = data.get("details")
+    if details:
+        lines.append(f"Details: {details}.")
+    if name == "start_workflow":
+        lines.append(
+            "Fix the call and try again: EVERY workflow input field must be "
+            "nested inside the single 'inputs' dict, with exactly the names and "
+            "types list_workflows declares for this template. Complete example: "
+            '{"username": "agent-health-tech", "name": "medication-refill-review", '
+            '"version": 1, "inputs": {"patient_code": "PAT-001", '
+            '"prescription_id": "RX-123", "medication": "Lisinopril 10mg"}}. '
+            f"You sent inputs={args.get('inputs') or {}!r} — an empty 'inputs' is "
+            "only valid for a template that declares no required inputs. Call "
+            "list_workflows if you are unsure of the required fields. Do NOT "
+            "resend the same payload."
+        )
+    else:
+        lines.append(
+            "Fix the arguments per the tool description and try again (call "
+            "list_workflows to discover valid templates and ids). If the failure "
+            "comes from information only the patient can provide (e.g. an "
+            "unknown reference), ask the patient instead of retrying."
+        )
+    return "\n".join(lines)
+
+
+def _missing_required_inputs(workflow_name: Any, inputs: dict[str, Any]) -> list[str]:
+    """Required input fields of a cached workflow template that the model did
+    not provide (empty when the template is unknown or nothing is cached)."""
+    template = _workflow_catalog.get(str(workflow_name or ""))
+    if not template:
+        return []
+    return [
+        field
+        for field, spec in (template.get("inputs") or {}).items()
+        if isinstance(spec, dict)
+        and spec.get("required")
+        and (inputs.get(field) in (None, ""))
+    ]
+
+
+async def _process_collab_call(ctx: Any, call_tool: Any, name: str, args: dict) -> Any:
+    """The trusted gateway every LLM CollaborationWorkflow call goes through
+    (see the section comment above for the three jobs it does)."""
+    fixed = {**(args or {}), "username": get_settings().collab_username}
+    if name == "start_workflow":
+        fixed = _normalize_start_workflow_args(fixed)
+        # Pre-flight against the cached template schema: a call that is missing
+        # required inputs is rejected HERE with a precise field list, before
+        # burning a server roundtrip.
+        missing = _missing_required_inputs(fixed.get("name"), fixed["inputs"])
+        if missing:
+            raise ModelRetry(
+                f"start_workflow REJECTED: the '{fixed.get('name')}' template "
+                f"requires these input fields you did not provide: {missing}. "
+                "Call start_workflow again with EVERY required field nested "
+                "inside the single 'inputs' dict, e.g. inputs={"
+                + ", ".join(f'"{f}": "<value>"' for f in missing)
+                + "}. Take the values from the conversation and previous tool "
+                "results; if one is genuinely unknown, ask the patient instead."
+            )
+    result = await call_tool(name, fixed)
+    data = coerce_dict(result)
+    if isinstance(data, dict) and data.get("ok") is False:
+        logfire.warn(
+            "collab tool {tool} returned ok=false; feeding the error back as "
+            "ModelRetry: {error}",
+            tool=name,
+            error=data.get("error"),
+        )
+        raise ModelRetry(_collab_failure_feedback(name, fixed, data))
+    return result
+
+
+# JSON-schema types for the workflow input specs list_workflows declares.
+_WORKFLOW_TYPE_MAP = {
+    "string": "string", "str": "string",
+    "integer": "integer", "int": "integer",
+    "number": "number", "float": "number",
+    "boolean": "boolean", "bool": "boolean",
+    "object": "object", "dict": "object",
+    "array": "array", "list": "array",
+}
+
+
+def _workflow_inputs_property() -> Optional[Dict[str, Any]]:
+    """A CONCRETE JSON schema for start_workflow's ``inputs`` parameter, built
+    from the cached workflow catalog (the union of every template's fields).
+
+    Why: the MCP server declares ``inputs`` as a free-form object
+    (additionalProperties), which some providers (Gemini function calling via
+    LiteLLM) strip during schema translation — the model then sees an object
+    with NO properties and is structurally unable to emit any key inside it,
+    so it keeps sending ``inputs={}`` no matter what the prompt or the retry
+    feedback says (a real failure we hit). Declaring the real fields makes
+    them generatable again. Returns None when nothing is cached (schema left
+    untouched)."""
+    if not _workflow_catalog:
+        return None
+    properties: Dict[str, Any] = {}
+    for wf_name, template in sorted(_workflow_catalog.items()):
+        for field, spec in (template.get("inputs") or {}).items():
+            spec = spec if isinstance(spec, dict) else {}
+            requirement = "REQUIRED" if spec.get("required") else "optional"
+            usage = f"{requirement} by '{wf_name}'"
+            existing = properties.get(field)
+            if existing is not None:
+                existing["description"] = f"{existing['description']}; {usage}"
+                continue
+            description = f"{usage}."
+            if spec.get("description"):
+                description += f" {spec['description']}"
+            properties[field] = {
+                "type": _WORKFLOW_TYPE_MAP.get(str(spec.get("type", "")).lower(), "string"),
+                "description": description,
+            }
+    if not properties:
+        return None
+    return {
+        "type": "object",
+        "description": (
+            "Initial inputs for the chosen template. Provide EVERY field the "
+            "template marks as required (see each field's description; fields "
+            "belonging to OTHER templates must be omitted)."
+        ),
+        "properties": properties,
+    }
+
+
+class _CollabToolset(MCPToolset):
+    """MCPToolset that rewrites the start_workflow schema the LLM sees: the
+    free-form ``inputs`` object is replaced with the concrete per-field schema
+    from ``_workflow_inputs_property`` (see its docstring for why). The server
+    still receives a plain dict, so nothing changes on the wire."""
+
+    async def get_tools(self, ctx: Any) -> dict[str, Any]:
+        tools = await super().get_tools(ctx)
+        start = tools.get("start_workflow")
+        if not _workflow_catalog:
+            # Normally loaded once at startup (app.on_chat_start); load lazily
+            # here so direct orchestration callers (tests, scripts) get the
+            # same rewritten schema.
+            await load_tool_catalog()
+        inputs_property = _workflow_inputs_property()
+        if start is None or inputs_property is None:
+            return tools
+        schema = deepcopy(start.tool_def.parameters_json_schema)
+        if isinstance(schema.get("properties"), dict):
+            schema["properties"]["inputs"] = inputs_property
+            tools["start_workflow"] = self.tool_for_tool_def(
+                replace(start.tool_def, parameters_json_schema=schema)
+            )
+        return tools
+
+
+def build_collab_toolset() -> MCPToolset:
+    """Build a per-turn CollaborationWorkflow toolset (opened/closed via
+    ``async with`` by the caller). Every call is routed through the trusted
+    gateway above; ``max_retries`` gives the model room to act on the
+    corrective feedback."""
+    return _CollabToolset(
+        get_settings().collab_mcp_url,
+        process_tool_call=_process_collab_call,
+        max_retries=_COLLAB_TOOL_RETRIES,
+    )
+
+
+async def call_collab_tool(tool_name: str, args: dict[str, Any]) -> Any:
+    """Call a single CollaborationWorkflow MCP tool deterministically (no LLM),
+    always as the configured WorkflowUser."""
+    with logfire.span(
+        "call_collab_tool (deterministic)", tool_name=tool_name, args=args
+    ):
+        server = build_collab_toolset()
+        fixed = {**(args or {}), "username": get_settings().collab_username}
+        return await server.direct_call_tool(tool_name, fixed)
+
+
+async def start_workflow_instance(
+    workflow_name: str, inputs: dict[str, Any], label: str = ""
+) -> dict[str, Any]:
+    """Deterministically start a CollaborationWorkflow instance (no LLM).
+
+    Resolves the template's current version via ``list_workflows`` (versions are
+    dynamic, never hardcoded), then calls ``start_workflow`` nesting every field
+    inside the single ``inputs`` dict as the server requires. Returns the created
+    instance payload; raises ``RuntimeError`` when the template does not exist or
+    the start is rejected.
+    """
+    listing = coerce_dict(await call_collab_tool("list_workflows", {})) or {}
+    versions = [
+        int(w["version"])
+        for w in listing.get("workflows", [])
+        if w.get("name") == workflow_name and w.get("version") is not None
+    ]
+    if not versions:
+        raise RuntimeError(
+            f"CollaborationWorkflow has no '{workflow_name}' template: {listing.get('error')}"
+        )
+    result = coerce_dict(
+        await call_collab_tool(
+            "start_workflow",
+            {
+                "name": workflow_name,
+                "version": max(versions),
+                "inputs": inputs,
+                "label": label or workflow_name,
+            },
+        )
+    ) or {}
+    if not result.get("ok"):
+        raise RuntimeError(f"start_workflow('{workflow_name}') failed: {result.get('error')}")
+    instance = result.get("instance")
+    return instance if isinstance(instance, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# 2c. Tool + workflow catalog cache — fetched ONCE at startup from both MCPs
+#     and reused for the whole process: the prompts advertise only tools that
+#     really exist server-side, the start_workflow schema the LLM sees is
+#     rebuilt from the real workflow input specs, and any drift between the
+#     static MCP_TOOLS registry and the live servers is surfaced in Logfire
+#     instead of failing mid-conversation.
+# ---------------------------------------------------------------------------
+_tool_catalog: Dict[str, Dict[str, str]] = {}
+# Workflow templates from list_workflows: {name: {"version": int, "inputs":
+# {field: {"type", "required", "description"}}}}. Feeds the start_workflow
+# schema rewrite and the gateway's required-inputs pre-flight.
+_workflow_catalog: Dict[str, Dict[str, Any]] = {}
+_catalog_lock = asyncio.Lock()
+
+
+async def load_tool_catalog(force: bool = False) -> Dict[str, Dict[str, str]]:
+    """Fetch and cache ``{source: {tool_name: description}}`` for both MCPs,
+    plus the CollaborationWorkflow template catalog (``list_workflows``).
+
+    Idempotent: after the first successful load every later call returns the
+    cache. A source that cannot be reached is cached as absent (``{}`` stays
+    empty for it) and retried on the next call.
+    """
+    async with _catalog_lock:
+        for source, builder in (
+            ("ehr", lambda: build_ehr_toolset(None)),
+            ("collaboration", build_collab_toolset),
+        ):
+            if _tool_catalog.get(source) and not force:
+                continue
+            try:
+                server = builder()
+                async with server:
+                    tools = await server.list_tools()
+                _tool_catalog[source] = {t.name: (t.description or "") for t in tools}
+                logfire.info(
+                    "cached {count} tools from the {source} MCP: {names}",
+                    count=len(_tool_catalog[source]),
+                    source=source,
+                    names=sorted(_tool_catalog[source]),
+                )
+            except Exception as exc:  # noqa: BLE001 - startup must not crash the UI
+                logfire.warn(
+                    "could not load the {source} MCP tool catalog: {error}",
+                    source=source,
+                    error=str(exc),
+                )
+        if not _workflow_catalog or force:
+            try:
+                listing = coerce_dict(await call_collab_tool("list_workflows", {})) or {}
+                _workflow_catalog.clear()
+                for wf in listing.get("workflows", []):
+                    if wf.get("name"):
+                        _workflow_catalog[str(wf["name"])] = {
+                            "version": wf.get("version"),
+                            "inputs": wf.get("inputs") or {},
+                        }
+                logfire.info(
+                    "cached {count} workflow templates: {names}",
+                    count=len(_workflow_catalog),
+                    names=sorted(_workflow_catalog),
+                )
+            except Exception as exc:  # noqa: BLE001 - startup must not crash the UI
+                logfire.warn(
+                    "could not load the workflow template catalog: {error}",
+                    error=str(exc),
+                )
+        _warn_on_registry_drift()
+        return dict(_tool_catalog)
+
+
+def _warn_on_registry_drift() -> None:
+    """Warn (once per load) when MCP_TOOLS references a tool no live MCP has."""
+    if not _tool_catalog:
+        return
+    live = {name for tools in _tool_catalog.values() for name in tools}
+    wired = {tool for tools in MCP_TOOLS.values() for tool in tools}
+    missing = sorted(wired - live)
+    if missing:
+        logfire.warn(
+            "MCP_TOOLS references tools absent from the live MCPs: {missing}",
+            missing=missing,
+        )
+
+
+def available_tool_names() -> set[str]:
+    """Every tool name the cached catalog knows about (both MCPs). Empty when
+    the catalog has not been loaded (e.g. unit tests): callers must then fall
+    back to the static MCP_TOOLS registry."""
+    return {name for tools in _tool_catalog.values() for name in tools}
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +639,43 @@ def tool_returned_success(messages: List[Any], tool_name: str) -> bool:
     return False
 
 
+def _started_workflow_names(messages: List[Any]) -> Iterator[str]:
+    """Yield the template name of every SUCCESSFUL start_workflow call in a
+    history. The name is read from the tool-CALL args (matched by tool_call_id),
+    falling back to the instance payload in the return."""
+    call_names: Dict[str, str] = {}
+    for m in messages:
+        for part in getattr(m, "parts", []):
+            if (
+                getattr(part, "part_kind", None) == "tool-call"
+                and getattr(part, "tool_name", None) == "start_workflow"
+            ):
+                args = getattr(part, "args", None)
+                if isinstance(args, str):
+                    args = coerce_dict(args)
+                if isinstance(args, dict) and args.get("name"):
+                    call_names[getattr(part, "tool_call_id", "")] = str(args["name"])
+    for part in iter_tool_returns(messages, "start_workflow"):
+        data = coerce_dict(getattr(part, "content", None))
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            continue
+        instance = data.get("instance") if isinstance(data.get("instance"), dict) else {}
+        name = (
+            call_names.get(getattr(part, "tool_call_id", ""))
+            or instance.get("template")
+            or instance.get("name")
+        )
+        if name:
+            yield str(name)
+
+
+def workflow_started_ok(messages: List[Any], workflow_name: str) -> bool:
+    """True iff ``start_workflow`` succeeded (``ok=true``) in this history for
+    the given template — so a refill-review start can never be passed off as an
+    escalation, and vice versa."""
+    return any(name == workflow_name for name in _started_workflow_names(messages))
+
+
 # ---------------------------------------------------------------------------
 # 5. PatientProfile — trusted per-turn snapshot injected into every agent via
 #    Pydantic AI deps.
@@ -228,11 +698,16 @@ class PatientProfile(BaseModel):
 # 6. TurnContext — everything one turn needs beyond the user message.
 # ---------------------------------------------------------------------------
 class TurnContext(BaseModel):
-    """The resolved model + settings, the shared clock, the rolling transcript
-    (cross-agent memory) and the milestone cards the turn produces for the UI.
+    """Everything one turn needs beyond the user message: model settings, the
+    shared clock, the rolling transcript (cross-agent memory), the Chainlit
+    ``session_id`` (for grouping Logfire spans per conversation) and the
+    milestone cards the turn produces for the UI.
 
-    ``llm`` stays None in unit tests (the agents are monkeypatched, so no agent
-    is ever built).
+    Models are NOT resolved here: each agent asks ``model_for(role)`` so the
+    tier registry decides. ``llm`` is only a global OVERRIDE hook — when set it
+    wins over every tier (handy in tests, or to force a single model). It stays
+    None in unit tests (the agents are monkeypatched, so no agent is ever
+    built).
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -242,10 +717,13 @@ class TurnContext(BaseModel):
     recent_transcript: str = ""
     current_datetime: str = ""
     current_date: str = ""
+    # Chainlit chat-session id, attached to the turn span and (via Logfire
+    # baggage) to every child span, so one conversation groups in Logfire.
+    session_id: str = ""
     cards: List[MilestoneCard] = Field(default_factory=list)
 
     @classmethod
-    def for_turn(cls, recent_transcript: str = "") -> "TurnContext":
+    def for_turn(cls, recent_transcript: str = "", session_id: str = "") -> "TurnContext":
         """Build a live context: one instant for the whole turn, so every agent
         prompt derives the human-readable 'now' and the ISO date from the SAME
         clock (relative dates like 'tomorrow' can never disagree)."""
@@ -253,12 +731,20 @@ class TurnContext(BaseModel):
         tz = now.strftime("%Z") or now.strftime("%z")
         stamp = now.strftime("%A, %Y-%m-%d %H:%M")
         return cls(
-            llm=get_model(),
             llm_settings=build_model_settings(),
             recent_transcript=recent_transcript,
             current_datetime=f"{stamp} ({tz})" if tz else stamp,
             current_date=now.date().isoformat(),
+            session_id=session_id,
         )
+
+    def model_for(self, role: str) -> Any:
+        """The model an agent role should run on this turn: the explicit
+        ``llm`` override when set, otherwise the role's tier model from the
+        AGENT_MODEL_TIERS registry."""
+        if self.llm is not None:
+            return self.llm
+        return get_model_for_role(role)
 
     def profile(self, patient_id: str) -> PatientProfile:
         """The patient snapshot handed to the agents as deps this turn."""
@@ -301,6 +787,9 @@ async def run_agent(
                     message,
                     deps=deps,
                     message_history=message_history,
+                    # None in normal operation -> the agent runs on the model
+                    # it was BUILT with (its role's tier). A non-None ctx.llm
+                    # is the global override (tests / forcing one model).
                     model=ctx.llm,
                     model_settings=ctx.llm_settings,
                     retries=settings.llm_output_retries,
@@ -360,14 +849,52 @@ def build_transcript_block(recent_transcript: str) -> str:
 # ---------------------------------------------------------------------------
 # 9. Cross-agent policies + the validators that enforce them
 # ---------------------------------------------------------------------------
+# Shared delegation policy for the CollaborationWorkflow MCP, injected into every
+# agent that carries its toolbox. This is the general fallback: EHREngine tools
+# resolve things ONLINE; whatever they cannot do is delegated as an OFFLINE
+# workflow instance. The trusted `username` is injected deterministically, but
+# the model is still told the value because the tool schema requires the field.
+WORKFLOW_DELEGATION_INSTRUCTION = (
+    "OFFLINE WORKFLOWS (CollaborationWorkflow MCP): requests the EHR tools "
+    "cannot complete in-session are delegated as OFFLINE workflows that staff "
+    "and bots resolve later. Tools: list_workflows, start_workflow, "
+    "get_workflow_status. Always pass username='agent-health-tech'.\n"
+    "HOW TO DELEGATE:\n"
+    "1. Call list_workflows and pick the template that matches the patient's "
+    "request (read each 'description' and its 'inputs' schema; note the exact "
+    "'name' and 'version').\n"
+    "2. Collect every REQUIRED input, with exactly the declared types. Use data "
+    "already in the conversation or from EHR tool results first; return "
+    "NeedMoreInfo to ask the patient ONLY for what is genuinely missing.\n"
+    "3. Call start_workflow(username, name, version, inputs={...}). CRITICAL: "
+    "nest ALL workflow fields inside the single 'inputs' dictionary — NEVER as "
+    "top-level parameters and NEVER with dot-notation like 'inputs.field'. "
+    "NEVER send an empty inputs dict when the template declares required "
+    "inputs. Complete example of a correct call: start_workflow(username="
+    "'agent-health-tech', name='medication-refill-review', version=1, inputs="
+    "{'patient_code': 'PAT-001', 'prescription_id': 'RX-123', 'medication': "
+    "'Lisinopril 10mg'}).\n"
+    "4. Only after start_workflow returns ok=true, return WorkflowStarted with "
+    "workflow_name, instance_id (from the result's instance), label and a short "
+    "summary. Tell the patient the request was received and will be handled "
+    "offline, referencing the instance id.\n"
+    "5. If a workflow tool fails (ok=false or a retry message), READ the error "
+    "and its details and fix EXACTLY the fields it lists before calling again — "
+    "NEVER resend the same payload.\n"
+    "If NO template matches the request, do NOT invent one and do NOT claim the "
+    "task was done: explain what you CAN do and ask how they'd like to proceed "
+    "(NeedMoreInfo), or escalate per the ESCALATION POLICY if it is a true "
+    "dead-end."
+)
+
 # Shared escalation policy injected into every agent that can escalate. Escalation
 # is a LAST RESORT: agents must first try to resolve obstacles WITH the patient
 # instead of handing off to a human at the first hurdle. When escalation IS
-# warranted, the case must be filed through the EHR (report_human_escalation) so
-# a human gets a real, trackable case + link.
+# warranted, the case is filed as a CollaborationWorkflow instance (the EHR no
+# longer has an escalation tool) so a human gets a real, trackable case.
 ESCALATION_INSTRUCTION = (
     "ESCALATION POLICY (LAST RESORT -- do NOT escalate eagerly):\n"
-    "Escalating to a human is a LAST RESORT. Do NOT call report_human_escalation "
+    "Escalating to a human is a LAST RESORT. Do NOT start an escalation workflow "
     "or return NeedsHumanEscalation just because you hit an obstacle (e.g. "
     "insurance not active, a missing referral, no matching slot, a policy "
     "requirement). Instead, STAY in the conversation: briefly explain the "
@@ -379,14 +906,22 @@ ESCALATION_INSTRUCTION = (
     "  (b) it is a genuine dead-end that persists AFTER you already tried to "
     "resolve it with the patient (the same step failed repeatedly / redundantly), "
     "or a real emergency / clinical red flag.\n"
-    "When (and ONLY when) escalation is truly warranted: FIRST call "
-    "report_human_escalation(reported_name, reported_phone, "
-    "reported_identification_number, initial_intent, failure_reason, patient_id, "
-    "agent_notes) using the patient's demographics from the conversation (pass the "
-    "patient_id you are acting for). THEN return NeedsHumanEscalation, filling "
-    "escalation_id and view_url (copy view_url from the result's `detail_page_url`) "
-    "from that tool's result. Never return "
-    "NeedsHumanEscalation without calling report_human_escalation first."
+    "When (and ONLY when) escalation is truly warranted, file it through the "
+    f"CollaborationWorkflow MCP ('{ESCALATION_WORKFLOW}' template):\n"
+    "  1. Call list_workflows (username='agent-health-tech') and locate the "
+    f"'{ESCALATION_WORKFLOW}' template (note its exact version).\n"
+    "  2. Call start_workflow with that name and version and inputs="
+    "{\"escalation_context\": \"...\"} — ONE free-text bundle nested inside the "
+    "'inputs' dict (never top-level, never dot-notation) that includes: the "
+    "patient's identity (name, phone, ID number, patient code if known), what "
+    "they were trying to accomplish, the EXACT failure/error text with any "
+    "error codes, every reference code involved (doctor_id, specialty, "
+    "payer_code, prescription_id), and what you already attempted.\n"
+    "  3. THEN return NeedsHumanEscalation, setting escalation_id to the "
+    "instance_id from the start_workflow result (as text) and leaving view_url "
+    "empty (offline cases have no public page).\n"
+    "Never return NeedsHumanEscalation without a successful start_workflow of "
+    f"'{ESCALATION_WORKFLOW}' first."
 )
 
 # Shared topic-change policy for the specialists (Sticky-Routing exit). Without
@@ -405,15 +940,35 @@ TOPIC_CHANGE_INSTRUCTION = (
 
 
 def require_real_escalation(ctx: RunContext[Any], output):
-    """Output validator: a NeedsHumanEscalation is only valid after a real
-    report_human_escalation MCP call, so the patient-facing card has a live link."""
-    if isinstance(output, NeedsHumanEscalation) and not tool_returned_success(
-        ctx.messages, "report_human_escalation"
+    """Output validator: a NeedsHumanEscalation is only valid after the
+    escalation workflow was REALLY started, so the case exists for staff."""
+    if isinstance(output, NeedsHumanEscalation) and not workflow_started_ok(
+        ctx.messages, ESCALATION_WORKFLOW
     ):
         raise ModelRetry(
-            "Do NOT return NeedsHumanEscalation yet: you have not called "
-            "report_human_escalation. Call it ONCE with the patient's demographics "
-            "and patient_id, then return NeedsHumanEscalation with escalation_id and "
-            "view_url filled from the tool result."
+            "Do NOT return NeedsHumanEscalation yet: you have not started the "
+            f"'{ESCALATION_WORKFLOW}' workflow. Call list_workflows to get its "
+            "current version, then start_workflow with inputs={'escalation_context': "
+            "<identity + intent + exact failure text + reference codes + what you "
+            "attempted>} nested inside the single 'inputs' dict, and only then "
+            "return NeedsHumanEscalation with escalation_id set to the returned "
+            "instance_id."
+        )
+    return output
+
+
+def require_real_workflow_start(ctx: RunContext[Any], output):
+    """Output validator: a WorkflowStarted is only valid after start_workflow
+    REALLY succeeded for that template — never a claimed delegation."""
+    if isinstance(output, WorkflowStarted) and not workflow_started_ok(
+        ctx.messages, output.workflow_name
+    ):
+        raise ModelRetry(
+            "Do NOT return WorkflowStarted yet: no successful start_workflow call "
+            f"for '{output.workflow_name}' exists in this conversation. Call "
+            "list_workflows to confirm the template name and version, call "
+            "start_workflow with ALL required fields nested inside the single "
+            "'inputs' dict, and only return WorkflowStarted after it returns "
+            "ok=true (copy instance_id from its result)."
         )
     return output

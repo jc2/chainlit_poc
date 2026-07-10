@@ -22,6 +22,7 @@ from src.orchestration.contracts import (
     RefillPendingReview,
     SlotsOffered,
     TriageIntent,
+    WorkflowStarted,
 )
 from src.orchestration.orchestrator import SessionState, run_turn
 from src.orchestration.triage_agent import TriageResult
@@ -182,6 +183,54 @@ async def test_sticky_specialist_terminal_releases_lock(monkeypatch):
     assert state.active_intent is None
     assert [c.kind for c in result.cards] == ["refill"]
     assert result.cards[0].props["status"] == "APPROVED"
+
+
+async def test_workflow_started_terminal_releases_lock_and_emits_card(monkeypatch):
+    # A NEW refill request is delegated to the offline medication-refill-review
+    # workflow: terminal outcome, workflow card, lock released.
+    started = WorkflowStarted(
+        workflow_name="medication-refill-review",
+        instance_id="7",
+        label="refill Lisinopril",
+        summary="Refill of Lisinopril 10mg delegated for pharmacist review.",
+        patient_reply="Tu solicitud quedo en revision. Tu referencia es la #7.",
+    )
+    monkeypatch.setattr(orch, "process_refill_message", _fake(started))
+
+    state = SessionState(patient_id="PAT-001", active_intent=TriageIntent.REFILL)
+    result = await run_turn("renueva mi lisinopril", state, TurnContext())
+
+    assert result.reply == "Tu solicitud quedo en revision. Tu referencia es la #7."
+    assert state.active_intent is None  # WorkflowStarted is terminal
+    assert [c.kind for c in result.cards] == ["workflow"]
+    assert result.cards[0].props["workflow_name"] == "medication-refill-review"
+    assert result.cards[0].props["instance_id"] == "7"
+
+
+async def test_other_task_routes_to_collaboration_specialist(monkeypatch):
+    # A genuine request no EHR specialist covers lands on the collaboration
+    # specialist, which delegates it as an offline workflow instance.
+    triage = TriageResult(
+        intent=TriageIntent.OTHER_TASK,
+        urgency_level=1,
+        extracted_symptoms=[],
+        provider_specialty_needed="None",
+    )
+    started = WorkflowStarted(
+        workflow_name="records-request",
+        instance_id="12",
+        summary="Medical records request delegated to the back office.",
+        patient_reply="Listo: tu solicitud fue enviada al equipo. Referencia #12.",
+    )
+    monkeypatch.setattr(orch, "process_triage_message", _fake(triage))
+    monkeypatch.setattr(orch, "process_collaboration_message", _fake(started))
+
+    state = SessionState(patient_id="PAT-001")
+    result = await run_turn("necesito una copia de mi historia clinica", state, TurnContext())
+
+    assert result.reply.startswith("Listo")
+    assert state.active_intent is None
+    assert [c.kind for c in result.cards] == ["workflow"]
 
 
 async def test_refill_pending_review_terminal_releases_lock(monkeypatch):

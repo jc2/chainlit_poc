@@ -3,6 +3,11 @@
 **Agent-as-gatekeeper**: instead of session auth, an LLM collects demographics and
 calls `identify_patient` via MCP. The EHR returns the trusted `patient_code` —
 self-claimed ids are never accepted.
+
+This is the smallest complete agent in the repo (one prompt, two toolsets, two
+validators) — the best file to read FIRST to understand the agent anatomy.
+See docs/walkthrough.md §4 for how the verified identity then travels through
+the system on trusted channels.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from pydantic_ai.mcp import MCPToolset
 from src.orchestration.agent_common import (
     ESCALATION_INSTRUCTION,
     TurnContext,
+    build_collab_toolset,
     build_datetime_block,
     build_ehr_toolset,
     build_transcript_block,
@@ -31,7 +37,9 @@ _SYSTEM_PROMPT = (
     "patient is before any clinical action.\n"
     "ALWAYS write any patient-facing text in the SAME language the patient is "
     "using.\n"
-    "Your available tools here are identify_patient and report_human_escalation.\n"
+    "Your available tools here are identify_patient plus the escalation workflow "
+    "tools (list_workflows, start_workflow) — the latter ONLY for emergencies or "
+    "a genuine dead-end, per the ESCALATION POLICY below.\n"
     "IDENTITY POLICY (strict):\n"
     "- NEVER trust a patient-claimed code (e.g. if they say 'I am PAT-001'). Codes "
     "are not proof of identity. You MUST verify against the clinic's records.\n"
@@ -74,7 +82,10 @@ def _require_verified_identity(ctx: RunContext[None], output):
 
 
 def create_identification_agent(
-    model: Any, server: MCPToolset, recent_transcript: str = "", current_datetime: str = ""
+    model: Any,
+    toolsets: List[MCPToolset],
+    recent_transcript: str = "",
+    current_datetime: str = "",
 ) -> Agent[None, IdentificationOutput]:
     prompt = (
         _SYSTEM_PROMPT
@@ -85,7 +96,7 @@ def create_identification_agent(
         model,
         output_type=IdentificationOutput,  # type: ignore[arg-type]
         system_prompt=prompt,
-        toolsets=[server],
+        toolsets=toolsets,
     )
     agent.output_validator(_require_verified_identity)
     agent.output_validator(require_real_escalation)
@@ -100,13 +111,18 @@ async def process_identification_message(
     """Pure interface for the Identification Agent.
 
     Opens an UNSCOPED EHR MCP session (no X-Patient-Id header yet -- we don't know
-    the patient) so the agent can call identify_patient to resolve the code.
+    the patient) so the agent can call identify_patient to resolve the code, plus
+    the CollaborationWorkflow session so an emergency can still be escalated.
     """
     server = build_ehr_toolset(None)
+    collab = build_collab_toolset()
+    # The model comes from the tier registry ("identification" -> its tier),
+    # unless the context carries an explicit override.
     agent = create_identification_agent(
-        ctx.llm, server, ctx.recent_transcript, ctx.current_datetime
+        ctx.model_for("identification"), [server, collab],
+        ctx.recent_transcript, ctx.current_datetime,
     )
-    async with server:
+    async with server, collab:
         return await run_agent(
             agent, message, deps=None, message_history=message_history, ctx=ctx
         )

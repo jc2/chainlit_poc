@@ -21,7 +21,7 @@ flowchart TD
     IdGate -- "unidentified" --> Identify["_identify(state, message, ctx)<br/>identification_agent (UNSCOPED MCP)"]
     Identify --> IdResult{"isinstance(result)"}
     IdResult -- "PatientIdentified" --> SetId["state.patient_id = patient_code<br/>add 'patient' card"]
-    IdResult -- "NeedsHumanEscalation" --> Esc["_handle_escalation<br/>file report_human_escalation + card"]
+    IdResult -- "NeedsHumanEscalation" --> Esc["_handle_escalation<br/>start human-escalation-triage workflow + card"]
     IdResult -- "NeedMoreInfo" --> Clarif["return clarification_question"]
     SetId --> Reply
     Esc --> Reply
@@ -60,11 +60,13 @@ flowchart TD
     Card -- "RefillApproved" --> CardRefillA["add 'refill' card APPROVED"]
     Card -- "RefillPendingReview" --> CardRefillP["add 'refill' card PENDING"]
     Card -- "BillingInfo" --> CardCost["add 'cost' card"]
+    Card -- "WorkflowStarted" --> CardWf["add 'workflow' card<br/>(offline delegation)"]
     Card -- "SchedulingFailed / RefillDenied" --> NoCard["no card"]
     CardAppt --> ReturnReply["return result.patient_reply"]
     CardRefillA --> ReturnReply
     CardRefillP --> ReturnReply
     CardCost --> ReturnReply
+    CardWf --> ReturnReply
     NoCard --> ReturnReply
 
     KeepLock1 --> Reply
@@ -94,7 +96,7 @@ flowchart TD
 - **`IdGate: state.patient_id is None?`** — `src/orchestration/orchestrator.py` lines 196-204. The identification gate: unidentified patients always go to `_identify`.
 - **`_identify(state, message, ctx)`** — `src/orchestration/orchestrator.py` lines 248-279. Runs `process_identification_message` (`src/orchestration/identification_agent.py` lines 95-105) with an UNSCOPED MCP toolset.
 - **`PatientIdentified`** — `src/orchestration/orchestrator.py` lines 251-266. Sets `state.patient_id`, builds the patient summary (`_extract_identify_result` 431 + `_identification_summary` 447), adds a `patient` card.
-- **`NeedsHumanEscalation` (shared handler)** — `src/orchestration/orchestrator.py` lines 582-615 (`_handle_escalation`). Files the case via `report_human_escalation` (agent-driven, with a deterministic fallback in `_file_escalation` 529-557) and adds an `escalation` card.
+- **`NeedsHumanEscalation` (shared handler)** — `src/orchestration/orchestrator.py` (`_handle_escalation`). Ensures the case really exists as a CollaborationWorkflow `human-escalation-triage` instance (agent-driven, with a deterministic fallback in `_file_escalation` that calls `start_workflow_instance`) and adds an `escalation` card — its id is the workflow instance id; offline cases have no public URL.
 - **`NeedMoreInfo`** — `src/orchestration/orchestrator.py` lines 271-272. Returns `clarification_question` to keep collecting demographics.
 - **`Lock: state.active_intent is None?`** — `src/orchestration/orchestrator.py` lines 197-201. Sticky Routing: a set lock skips triage and goes straight to the specialist.
 - **`_classify_and_dispatch(state, message, ctx)`** — `src/orchestration/orchestrator.py` lines 207-246. The un-locked routing entry point.

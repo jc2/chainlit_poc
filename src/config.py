@@ -25,11 +25,30 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     llm_model: str
+    # Model TIERS: three capability/cost levels the agents are mapped onto.
+    # Which agent uses which tier lives in AGENT_MODEL_TIERS
+    # (src/orchestration/agent_common.py); these settings only say WHICH model
+    # id backs each tier. All three default to LLM_MODEL, so with no extra env
+    # vars the whole app runs on one model (today's setup) — upgrading e.g.
+    # the tool-calling specialists is then a one-line .env change.
+    #   tier1: fast/cheap — classification-style agents with no tools.
+    #   tier2: standard  — tool-calling agents (the default workhorse).
+    #   tier3: strongest — complex / safety-critical flows.
+    llm_model_tier1: str
+    llm_model_tier2: str
+    llm_model_tier3: str
     litellm_proxy_url: str
     litellm_api_key: str
     temperature: float
-    # EHREngine MCP (Streamable HTTP). Patient identity travels in X-Patient-Id.
+    # EHREngine MCP (Streamable HTTP): online, in-session tools. Patient identity
+    # travels in X-Patient-Id.
     ehr_mcp_url: str
+    # CollaborationWorkflow MCP (Streamable HTTP): offline task workflows for
+    # whatever EHREngine cannot resolve in-session (escalations, refill reviews).
+    collab_mcp_url: str
+    # Registered WorkflowUser every CollaborationWorkflow action is attributed
+    # to. Injected deterministically into each tool call (never LLM-supplied).
+    collab_username: str
     # Logfire write token: the app's only observability/debugging surface.
     logfire_token: str
     # Wall-clock cap per agent run (LLM + tools). Retried on timeout.
@@ -44,12 +63,20 @@ class Settings(BaseModel):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    default_model = os.getenv("LLM_MODEL", "anthropic/haiku-4.5")
     return Settings(
-        llm_model=os.getenv("LLM_MODEL", "anthropic/haiku-4.5"),
+        llm_model=default_model,
+        llm_model_tier1=os.getenv("LLM_MODEL_TIER1", default_model),
+        llm_model_tier2=os.getenv("LLM_MODEL_TIER2", default_model),
+        llm_model_tier3=os.getenv("LLM_MODEL_TIER3", default_model),
         litellm_proxy_url=os.getenv("LITELLM_PROXY_URL", "http://localhost:8787"),
         litellm_api_key=os.getenv("LITELLM_API_KEY", ""),
         temperature=float(os.getenv("LLM_TEMPERATURE", "0.7")),
-        ehr_mcp_url=os.getenv("EHR_MCP_URL", "http://127.0.0.1:8010/mcp"),
+        ehr_mcp_url=os.getenv("EHR_MCP_URL", "http://localhost:8010/mcp/public"),
+        collab_mcp_url=os.getenv(
+            "COLLAB_MCP_URL", "http://localhost:8020/mcp/workflow-creator"
+        ),
+        collab_username=os.getenv("COLLAB_MCP_USERNAME", "agent-health-tech"),
         logfire_token=os.getenv("LOGFIRE_TOKEN", _DEFAULT_LOGFIRE_TOKEN),
         llm_run_timeout_s=float(os.getenv("LLM_RUN_TIMEOUT_S", "180")),
         llm_max_retries=max(1, int(os.getenv("LLM_MAX_RETRIES", "2"))),
