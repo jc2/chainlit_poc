@@ -247,6 +247,7 @@ STT. Best in Chromium browsers.
 | `make test-integration` | Live API + MCP tests (costs $) |
 | `make test` | All tests (integration auto-skips without key/MCP) |
 | `make test-view` | Watch e2e UI tests in a real browser |
+| `make test-evals` | Simulated-user evals + LLM judge (costs $$) |
 
 ---
 
@@ -257,12 +258,14 @@ STT. Best in Chromium browsers.
 | `tests/unit/` | Orchestrator routing (mocked agents), contracts, escalations, tool-result parsing |
 | `tests/integration/test_ehr_flow.py` | Live agents + EHREngine and CollaborationWorkflow MCPs |
 | `tests/integration/test_ui_e2e.py` | Playwright: full UI flows per feature |
+| `tests/evals/` | Simulated-user conversations (easy + erratic personas) graded by deterministic checks + an LLM judge, with per-persona success-rate bars (see `tests/evals/README.md`) |
 
 ```bash
 make test-install      # one-time: Chromium for Playwright
 make test-unit         # fast, free
 make test-integration  # needs LITELLM_API_KEY + both MCPs
 make test-view         # headed browser, slow-mo
+make test-evals        # simulated users + LLM judge (RUN_EVALS=1)
 ```
 
 ---

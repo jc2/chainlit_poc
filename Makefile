@@ -5,7 +5,7 @@ COMPOSE := docker compose
 APP_TARGET := src/ui/app.py
 
 .DEFAULT_GOAL := help
-.PHONY: help install run up down logs ps clean test test-unit test-integration test-view test-install
+.PHONY: help install run up down logs ps clean test test-unit test-integration test-view test-install test-evals
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -63,3 +63,6 @@ test-integration: ## Run only integration tests (live API + MCP; cost $)
 
 test-view: ## Watch the e2e UI tests in a real browser, slowly, pausing at each end ($)
 	PYTHONPATH=. uv run pytest tests/integration/test_ui_e2e.py -v --headed --slowmo 2000
+
+test-evals: ## Simulated-user evals + LLM judge (live API + MCP; cost $$). Knobs: EVALS_REPEAT, EVAL_USER_MODEL, EVAL_JUDGE_MODEL
+	RUN_EVALS=1 PYTHONPATH=. uv run pytest tests/evals -v -s

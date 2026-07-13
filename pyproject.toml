@@ -12,6 +12,7 @@ dependencies = [
     "pytest-playwright",
     "pydantic-ai-slim[openai,mcp]>=1.107,<2",
     "logfire[httpx]>=4.37.0",
+    "pydantic-evals>=1.107.0",
 ]
 
 # This is an application, not a library. Tell uv not to build/install the
@@ -26,4 +27,5 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "integration: hits the live LiteLLM proxy (needs LITELLM_API_KEY); auto-skipped if unset",
+    "evals: simulated-user conversations graded by an LLM judge; only run with RUN_EVALS=1 (cost $$)",
 ]
